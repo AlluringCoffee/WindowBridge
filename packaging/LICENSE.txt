@@ -1,0 +1,22 @@
+WindowBridge - Open Source License (MIT OR Apache-2.0)
+
+Copyright (c) 2026 Timothy Bunce and WindowBridge Contributors.
+
+WindowBridge is dual-licensed under either of:
+
+  * MIT License (https://opensource.org/licenses/MIT)
+  * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+at your option. You may freely use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of WindowBridge for personal or commercial use
+under the terms of either license.
+
+Third-Party Components
+----------------------
+WindowBridge includes open-source Rust crates and, in Linux binary packages,
+dynamically loaded LGPLv2.1 FFmpeg libraries (`libavcodec` and `libavutil`).
+Full license texts and attributions are provided in THIRD-PARTY-NOTICES.txt.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

@@ -1,0 +1,57 @@
+WindowBridge privacy notice
+===========================
+
+Summary: WindowBridge has no telemetry, no analytics, no accounts and no
+automatic background update checks, and it contacts no server run by anyone.
+The only network traffic it creates is on your local network between the
+computers you pair.
+
+What it was checked against: the WindowBridge source code (engine, control panel
+and installer) and its dependency list are audited to ensure no HTTP clients,
+analytics SDKs, crash-reporting uploaders or phone-home background tasks are
+present.
+
+Network
+- The engine sends window pictures, video, mouse/keyboard events, 2D screen map
+  updates, optional clipboard text/PNG images, and optional encrypted LAN audio
+  (desktop playback + on-demand microphone) directly between your paired
+  computers over QUIC (UDP, default port 49200), encrypted end-to-end with
+  TLS 1.3. When audio is silent or no application is recording from the virtual
+  microphone, 0 bytes/sec are transmitted.
+- Each computer generates its own self-signed certificate on first use. In desk
+  mode, WindowBridge announces its display name, device ID and certificate
+  fingerprint on your local network over mDNS (UDP port 5353) so nearby
+  computers can discover it during setup. Pairing uses a 6-digit PIN you enter
+  yourself (verified with SPAKE2); pairing is never automatic, and sessions are
+  accepted only from peers whose certificate fingerprint is pinned in your local
+  `desk.toml` trust list.
+- Local control between `windowbridge-ui` and `windowbridge` uses only local OS
+  channels on the same machine (a named pipe on Windows, a user-private Unix
+  domain socket on Linux); nothing listens for them on the network.
+
+What is stored on your computer
+- Your computer's certificate, private key and paired-computer map (Windows:
+  `%APPDATA%\WindowBridge`; Linux: `~/.config/WindowBridge`). The private key
+  never leaves your computer.
+- A crash-recovery lease journal of currently parked windows so they can be
+  restored automatically after a crash or power loss (Windows:
+  `%LOCALAPPDATA%\WindowBridge\leases`; Linux:
+  `~/.local/state/windowbridge/leases`). Entries are deleted as soon as each
+  window is restored.
+- Local diagnostic logs (`logs/` inside the config folder). Unrelated window
+  titles, typed characters and clipboard contents are never written to logs.
+
+What is shared with your paired computers
+- Only the windows you choose to send (pixels, window size, title for the
+  picture-in-picture bar, and remote mouse/keyboard input directed into them),
+  subject to each computer's "Accept incoming windows" switch.
+- Only when mouse/keyboard sharing (`--kvm`) is enabled: pointer/key events when
+  your cursor crosses into a paired screen, plus copied plain text (up to 1 MiB)
+  when clipboard sharing is enabled on both computers. Clipboard entries marked
+  private/sensitive (such as password-manager copies) are never read or sent.
+- While KVM is enabled on Windows, the engine checks local running process names
+  every few seconds solely to pause automatically when another KVM tool
+  (Barrier, Deskflow, Input Leap, Synergy) is actively connected. Those names
+  never leave your computer.
+
+Nothing is sent to the author or any third party.

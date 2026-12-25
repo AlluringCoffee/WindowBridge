@@ -1,0 +1,14 @@
+WindowBridge is dual-licensed under either of:
+
+- MIT License (LICENSE-MIT or https://opensource.org/licenses/MIT)
+- Apache License, Version 2.0 (LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0)
+
+at your option.
+
+Copyright (c) 2026 Timothy Bunce and WindowBridge Contributors.
+
+Third-Party Components:
+Binary distributions of WindowBridge for Linux bundle dynamically-loaded
+LGPLv2.1 builds of FFmpeg (`libavcodec` and `libavutil`) alongside other
+open-source dependencies. Full license texts and attributions are included
+in `THIRD-PARTY-NOTICES.txt`.

@@ -1,0 +1,26 @@
+[package]
+name = "wb-codec"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Linux/ARM runtime-loaded FFmpeg video codec backend (dlopen, pure LGPLv2.1 bundle or system libavcodec).
+ffmpeg = ["dep:libc"]
+
+[dependencies]
+wb-proto = { path = "../wb-proto" }
+bytes = "1"
+lz4_flex = "0.11"
+rayon = "1"
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+rand = "0.9"

@@ -1,0 +1,44 @@
+[package]
+name = "wb-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "WindowBridge control panel (windowbridge-ui)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "windowbridge-ui"
+path = "src/main.rs"
+
+[dependencies]
+wb-core = { path = "../wb-core" }
+wb-proto = { path = "../wb-proto" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = { version = "0.37", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+dirs = "6"
+png = "0.18"
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Console",
+    "Win32_Storage_FileSystem", "Win32_Security",
+    "Win32_System_Registry", "Win32_System_Threading",
+    "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+tray-icon = { version = "0.26", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["rt", "sync"] }
+x11rb = { version = "0.13", default-features = false }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+
+[dev-dependencies]
+tempfile = "3"
+

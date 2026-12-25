@@ -1,0 +1,24 @@
+# Example multi-machine testbed layout (uses RFC 5737 documentation IPs).
+quic_port = 49200
+
+[machines.Workstation-A]
+os = "windows"
+ip = "192.0.2.10"
+cert_fingerprint = "0000000000000000000000000000000000000000000000000000000000000001"
+[machines.Workstation-A.display]
+width = 3840
+height = 2160
+scale = 1.0
+
+[machines.Workstation-B]
+os = "linux"
+ip = "192.0.2.20"
+cert_fingerprint = "0000000000000000000000000000000000000000000000000000000000000002"
+[machines.Workstation-B.display]
+width = 3440
+height = 1440
+scale = 1.0
+
+[layout]
+# Workstation-B is physically left of Workstation-A
+left_of = { "Workstation-B" = "Workstation-A" }

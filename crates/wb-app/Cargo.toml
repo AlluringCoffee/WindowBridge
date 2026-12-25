@@ -1,0 +1,63 @@
+[package]
+name = "wb-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "windowbridge"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+wb-proto = { path = "../wb-proto" }
+wb-codec = { path = "../wb-codec" }
+wb-core = { path = "../wb-core" }
+wb-net = { path = "../wb-net" }
+wb-render = { path = "../wb-render" }
+# Barcode decoder for latency sampling (dev/test probe).
+wb-testkit = { path = "../wb-testkit" }
+anyhow = "1"
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.9"
+rayon = "1"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "net", "signal"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+winit = "0.30"
+# P1 desk mode: PIN pairing (SPAKE2 + HMAC key confirmation) and mDNS/DNS-SD discovery.
+spake2 = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+zeroize = "1"
+getrandom = "0.3"
+mdns-sd = { version = "0.21", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wb-linux = { path = "../wb-linux" }
+# M7: the viewer's video decoder (FFmpeg with NVDEC, software fallback).
+wb-codec = { path = "../wb-codec", features = ["ffmpeg"] }
+# X11 backend (XFCE and other X11 sessions): XTEST injection, CLIPBOARD selection, XGrabKey, RandR/EWMH placement, XComposite capture, XShape input passthrough, XDamage event-driven capture.
+x11rb = { version = "0.13", features = ["xtest", "xfixes", "randr", "composite", "shape", "damage", "shm"] }
+libc = "0.2"
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+wb-win32 = { path = "../wb-win32" }
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_LibraryLoader",
+  "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

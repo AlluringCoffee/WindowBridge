@@ -1,0 +1,23 @@
+[package]
+name = "wb-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+wb-proto = { path = "../wb-proto" }
+winit = "0.30"
+egui = { version = "0.37", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = "0.37"
+egui-winit = { version = "0.37", default-features = false }
+pollster = "1.0.1"
+wgpu = "30.0.1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+wb-codec = { path = "../wb-codec" }

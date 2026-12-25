@@ -1,0 +1,191 @@
+WindowBridge changelog
+======================
+
+1.6.0
+-----
+* Public Open-Source Release (dual-licensed under MIT OR Apache-2.0).
+* Universal zero-config encrypted LAN audio on Linux and Windows:
+  - Linux automatically creates virtual PipeWire/PulseAudio devices (`WindowBridge_Speaker` and `WindowBridge_Mic`) on any stock distro (while preserving existing `Windows_GoXLR` setups and `WB_AUDIO_*` overrides), with automatic fallback to the default sink monitor.
+  - Windows enumerates active WASAPI devices (`list_audio_devices`) and defaults seamlessly to the system speaker and microphone (while auto-preferring GoXLR endpoints when present).
+* Full Control Panel (`wb-ui`) & Doctor (`Check my setup`) Audio integration:
+  - Toggle encrypted LAN audio directly in Setup and the First-Run Wizard, configure optional preferred output/microphone names, view live encrypted audio status on Home, and verify audio bridge health in Doctor.
+* Community, CI & Release polish: GitHub Actions CI for Windows and Ubuntu, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, issue templates, and sanitized public documentation.
+
+1.5.0
+-----
+* Integrated encrypted bidirectional LAN audio bridge over WindowBridge's existing mTLS 1.3 QUIC datagrams (`Capabilities::AUDIO_BRIDGE`):
+  - Windows: native CoreAudio WASAPI Event-Driven Auto-Convert engine (`wb-win32::audio`) with lock-free SPSC ring buffer, smooth ±400 ppm fractional ASRC resampling, MMCSS "Pro Audio" priority, USB re-enumeration `(2- ` prefix resilience, automatic GoXLR hot-recovery, and on-demand mic capture (0% idle CPU / 0 B/s when Linux is not recording).
+  - Linux: zero-dependency dynamic `libpulse-simple.so.0` + `libpulse.so.0` PipeWire backend with 2.0 s desktop silence gating and event-driven virtual mic demand signaling (`Control::AudioDemand`).
+* Fast cached Windows startup video probe (`video_probe_cache.json` keyed by DXGI adapter/driver + parallel encoder/decoder probing + `Notify` wait before dialing): eliminates the 5.2 s cold-boot handshake race and cuts repeat startup probe time to < 5 ms.
+* Single-instance low-RAM Windows tray host (`wb-ui`): enforces `Local\WindowBridge-UI-SingleInstance`, wakes/focuses existing window on re-launch, and spawns the `wgpu` control panel on demand (`--ui-window`), dropping idle tray memory from ~232-297 MB to ~5-10 MB.
+* Fix Linux X11 early-boot `Authorization required` race by verifying `x11rb::connect(None)` readiness in `ensure_graphical_env`.
+* 3-generation rolling log rotation (`.1`, `.2`, `.3`) across `engine.log`, `guardian.log`, and `ui.log`.
+
+1.4.3
+-----
+* Fix 720 px bottom-third KVM dead zone on mixed-resolution edges (3840x2160 <-> 3440x1440) using full proportional edge mapping for sole neighbors.
+* Fix Winsock WSAENOBUFS (10055) packet drops by sizing QUIC UDP send/recv socket buffers to 4 MiB.
+* Fix X11 outbound KVM warp_pointer flush, unchecked grab_keyboard (AlreadyGrabbed), and 250 ms idle poll lag; add Wayland portal/libei reconnect loop.
+* Fix Windows WH_MOUSE_LL/WH_KEYBOARD_LL hook safety (remove logging from hook callbacks, handle SetCursorPos UIPI failure) and prevent secondary pooled connections from hijacking active Remote KVM.
+* Fix Nv12Frame plane recycling in viewer/ffmpeg, framing Decoder capacity retention, MuxAcceptor child task abort, and AudioBridge OpenBLAS thread memory.
+
+1.4.2
+-----
+* Fix static teleported window mux lease drops after 1.5s caused by heartbeat starvation and misrouted mux HeartbeatAck in agent.rs.
+* Enable symmetric IDLE_CONSERVE (5s heartbeat / 15s silence) on viewer Stream 0 when idle.
+* Preserve VIDEO_HEVC_444 decode capability on Windows inbound mux leases.
+* Pass peer_dev_id to Control::KvmReady in non-mux viewer sessions.
+
+1.4.1
+-----
+Linux-to-Windows Ctrl+C & X11 KVM clipboard reliability fixes:
+- X11 outbound KVM (`wb-kvm-x11-out`) false-grab fix:
+  - `Injector::release_all` (`KvmEvent::Leave`) insets the X11 pointer away from
+    crossing border pixels so the pointer is not left parked on the seam.
+  - `outbound_controller_thread` seeds `last_pt` without feeding `kvm.mouse`,
+    only feeds on real pointer motion (or active `crossing_delay_ms` push),
+    uses live `geom_rect(&conn)` instead of hardcoded `1920x1080`, and
+    immediately releases any active `XGrabKeyboard`/`XGrabPointer` when
+    `inbound_busy` becomes `true`.
+- X11 `CLIPBOARD` selection watcher (`wb-clip-x11`):
+  - Drains `down.try_recv()` before `poll_for_event()` and avoids `.reply()`
+    between `poll_for_event()` and `poll_fds()` so `x11rb` queued events never
+    stall in user space.
+  - Uses `CURRENT_TIME`, rotating `WINDOWBRIDGE_CLIP_0`/`_1` properties,
+    ordered fallback targets (`UTF8_STRING`, `text/plain;charset=utf-8`,
+    `TEXT`, `STRING`, `image/png`), and 40 ms async-owner retries.
+- `ClipSync` & Windows clipboard:
+  - Tuned `REPEAT_WINDOW_MS` (`150 ms`) and `ECHO_WINDOW_MS` (`600 ms`) so
+    human `Ctrl+C` retries are never dropped.
+  - Windows `OpenClipboard` uses `5 ms` backoff (`60` tries) and only updates
+    `OWN_SEQ` on successful writes.
+- Modifier VK normalization:
+  - `hid_from_key` normalizes generic and non-extended modifier VKs
+    (`VK_CONTROL`, `VK_SHIFT`, `VK_MENU`, `VK_L*`/`VK_R*`).
+
+1.4.0
+-----
+Seamless ergonomics, Linux hardware encoding, and 4:4:4 chroma motion mode:
+- Cold-boot zero-D3D11-handle probe:
+  - Windows `NvencEncoder::probe` and `MfDecoder` use a standalone D3D11 device
+    instead of populating `capture::SHARED_GPU`, keeping idle cold-boot RAM at
+    ~49.5 MiB with zero persistent GPU handles.
+- Drag-to-teleport across monitor seams:
+  - Dragging a window across a configured monitor seam (Windows `MoveSizeHook` /
+    Linux X11 `ConfigureNotify` watcher) automatically teleports it to that peer
+    while preserving its pre-drag on-screen position for Return.
+- Linux hardware video encoding (`NVENC` / `VAAPI`) + odd/scaled windows:
+  - `FfmpegEncoder` supports `hevc_nvenc`/`h264_nvenc` and `hevc_vaapi`/`h264_vaapi`
+    via `av_hwframe_ctx_alloc`, plus `bgra_scale_into` for arbitrary/odd window sizes.
+- 4:4:4 chroma motion mode (`Capabilities::VIDEO_HEVC_444`):
+  - Full-resolution `YUV444` HEVC encoding/decoding (`NVENC`/`NVDEC` on Windows,
+    `hevc_nvenc`/`hevc_decoder` on Linux) eliminates color fringing on colored
+    IDE text during motion.
+
+1.3.0
+-----
+Conservative idle energy, GPU, memory, and wakeup optimization release:
+- Zero idle GPU/VRAM footprint:
+  - Windows `NvdecDecoder` uses a ref-counted `CudaSession` (`cuDevicePrimaryCtxRetain`
+    / `cuDevicePrimaryCtxRelease_v2`) so `windowbridge.exe` holds zero CUDA contexts
+    and zero VRAM when idle (eliminating 24/7 NVIDIA P2 clock lock).
+  - Linux & Windows viewers lazily initialize `wgpu::Gpu` on first PiP spawn and
+    release it immediately when the last PiP closes (`0 MiB` idle VRAM), defaulting
+    to `PowerPreference::LowPower` unless `WB_GPU_PREF=high`.
+  - Windows `GraphicsCapture` D3D11 device is created lazily on first teleport and
+    released when the last lease ends (`WB_GPU_WARMUP=1` restores eager warmup).
+- Zero-wakeup event-driven Linux loops:
+  - `wb-clip-x11` and `wb-hotkeys-x11` block in `poll(2)` on the X11 socket + wake
+    pipe (`0` idle wakeups/sec instead of 50–67 Hz polling).
+  - `wb-kvm-x11-out` uses adaptive pointer polling (`250 ms` when stationary,
+    `0` `QueryPointer` calls when paused or no peers) and `poll(2)` when remote.
+  - Wayland `wl-clipboard` uses `wl-paste --watch` event notifications.
+- Conservative idle timers & heartbeats:
+  - `Capabilities::IDLE_CONSERVE` (`1 << 10`) backs off idle Stream-0 heartbeats to
+    `5 s` (`15 s` silence) while `0` leases are active, snapping back to `500 ms` /
+    `1500 ms` the instant a lease starts.
+  - `viewer::hud_task` sleeps on `Notify` while no lease is active; `guardian` polls
+    at `500 ms`; `agent` idle loop sleeps `1000 ms`; `wb-ui` uses a `Condvar`
+    (`2 s` visible / `15 s` in tray); mDNS requery backs off to `30 s`.
+
+1.2.0
+-----
+Platform & feature expansion release:
+- Rich lossless PNG clipboard sync (`Capabilities::CLIPBOARD_IMAGE`,
+  `Control::ClipboardImage`): extends KVM shared clipboard beyond UTF-8 text to
+  lossless PNG images across Windows (`"PNG"` + `CF_DIB`), Linux X11
+  (`image/png` + `INCR` large-paste support), and Wayland (`wl-clipboard`).
+- Native Wayland window sender: drives `org.freedesktop.portal.ScreenCast`
+  (`SelectSources` window picker + `OpenPipeWireRemote`) and PipeWire/GStreamer
+  `pipewiresrc` frame capture so native Wayland sessions can teleport windows
+  to Windows and Linux viewers.
+- D3D11-accelerated Media Foundation decoder (`IMFDXGIDeviceManager` +
+  `IMF2DBuffer::Lock2D`): hardware-accelerates H.264 and HEVC decoding on
+  Intel, AMD, and Qualcomm Windows GPUs with automatic CPU fallback.
+
+1.1.0
+-----
+Next-tier latency, architecture, and signing release:
+- Single-connection QUIC stream multiplexing (`MUX_LEASES`): unlimited concurrent
+  outbound/inbound window leases share one persistent QUIC connection per peer
+  with 0 ms dial overhead, zero post-lease connection churn, and pre-spawn KVM
+  datagram delivery.
+- Windows hardware NVDEC decoder (`nvdec-hevc` / `nvdec-h264`): dynamically loads
+  the NVIDIA driver's `nvcuvid.dll` + `nvcuda.dll` for zero-delay hardware
+  HEVC and H.264 decoding on stock Windows 11 without requiring the Microsoft
+  Store HEVC extension (automatic fallback to Media Foundation).
+- Linux X11 `MIT-SHM` (`XShmGetImage`) capture: pairs `XDamage` with SysV
+  shared-memory capture to eliminate X11 socket copies during active motion.
+- Live 2D map monitor proportions: auto-detects and persists real desktop
+  dimensions (and peer `KvmReady` sizes) while preserving snapped edge seams.
+- Offline Ed25519 manifest signing & verification: `wb-ui` and
+  `tools/sign_release.py` support Ed25519 keygen, detached `manifest.json.sig`
+  signing, and offline verification.
+
+1.0.0
+-----
+Full universal multi-computer release (Phases 1 through 7).
+
+Highlights since 0.1.0:
+- Any GPU on Windows and Linux (Phase 2A): Windows falls back automatically from
+  NVENC to Windows Media Foundation hardware/software H.264 and HEVC encoders and
+  decoders (AMD, Intel, Qualcomm, VMs); Linux cascades NVDEC -> VAAPI -> DRM ->
+  V4L2 M2M -> slice-threaded software decoding.
+- Self-contained Linux bundle & system tray (Phase 2B): Linux packages now ship
+  pure-LGPLv2.1 minimal FFmpeg 9.1 libraries in `lib/` loaded dynamically at
+  runtime (no prerequisite FFmpeg install needed), a StatusNotifierItem +
+  dbusmenu system tray icon, and Wayland fallbacks for GNOME and wlroots
+  compositors (`Sway`, `Hyprland`, `COSMIC`, `labwc`).
+- Up to 8 computers, 2D screen map, two-way KVM & hotkeys (Phase 3, wire 1.4):
+  drag-and-drop 2D monitor map editor replicated live across all paired PCs;
+  "Identify screens" banner flash; L-shaped and 2x2 multi-hop pointer routing
+  with configurable dead corners and crossing push delay; any Windows or Linux
+  X11 computer can drive any other computer's mouse and keyboard; relative mouse
+  deltas for 3D games; per-computer sharing switches; full editable shortcut
+  table with live conflict detection, key recorder, number hotkeys (`1..8`),
+  cursor lock, and emergency `Panic` (`Win+Shift+Alt+Backspace`).
+- Windows-to-Windows viewer & mesh links (Phase 4): Windows now hosts incoming
+  picture-in-picture windows directly (`DX12` + `NV12` shader, `Win32` work-area
+  docking, cascading `HWND_TOPMOST` windows, focus hand-back, and Media
+  Foundation video decoding) with deterministic Windows <-> Windows mesh pools.
+- Raspberry Pi & ARM64 Linux (Phase 5): clean `aarch64-unknown-linux-gnu` target
+  support, `V4L2 M2M` / `DRM` (`hevc_rpi`) hardware decoding, automatic
+  `Control::VideoCap` negotiation (`1080p60` cap on Raspberry Pi 4, `4Kp60` on
+  Raspberry Pi 5), and `--linux-arch aarch64` installer packaging.
+- Linux X11 window sender (Phase 6, ADR 0009): enumerate and send X11 windows
+  from Linux to Windows or Linux viewers (`XComposite` capture, `AlphaGhost`
+  opacity + `XShape` input passthrough parking, durable `LinuxEntry` crash
+  recovery journal, synthetic leaf-subwindow X11 input, and `FfmpegEncoder`
+  hardware video with lossless LZ4 delta fallback).
+- Release 1.0 polish (Phase 7): offline `manifest.json` + `SHA256SUMS.txt`
+  integrity verification (`tools/sign_release.py`, `wb-ui` manifest verifier),
+  `USER_GUIDE.md`, `BENCHMARKS.md`, and `WEBSITE.md`.
+
+0.1.0 (beta)
+------------
+First packaged release: PIN pairing (`SPAKE2`) and local `mDNS` discovery,
+per-user Windows `.exe` and Linux `.run` installers, Windows -> Linux window
+teleportation (`WGC` + `NVENC`/`NVDEC` + lossless `Lz4Xor` tiles), durable
+crash-recovery guardian/journal, one-way Windows -> Linux software KVM (wire
+1.1), and shared text clipboard with password-manager privacy filtering (wire
+1.2–1.3).

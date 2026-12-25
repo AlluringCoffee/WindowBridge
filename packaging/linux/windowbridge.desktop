@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WindowBridge
+GenericName=Window teleport
+Comment=Send a window from a Windows PC to this PC as a live picture-in-picture
+Exec=windowbridge-ui
+Icon=windowbridge
+Terminal=false
+Categories=Utility;Network;
+StartupWMClass=windowbridge

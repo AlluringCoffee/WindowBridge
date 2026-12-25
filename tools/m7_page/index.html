@@ -1,0 +1,28 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>WB-M7-PAGE</title>
+<style>
+html,body{margin:0;padding:0;background:#fff;font:15px Consolas,monospace;color:#111}
+.row{height:30px;line-height:30px;white-space:nowrap;overflow:hidden;padding-left:12px;box-sizing:border-box}
+.row:nth-child(odd){background:#eef3fb}
+.bar{display:inline-block;height:14px;vertical-align:middle;margin-left:16px}
+</style></head>
+<body>
+<script>
+// M7 scroll page: 4000 rows of dense text and colour bars, so every wheel notch changes most of the window
+// (tools/m5_page is blank white and would not trigger motion). Title channel as in tools/m5_page: WB-SCROLL:<y>:<wheels>.
+var html = [];
+for (var i = 0; i < 4000; i++) {
+  var w = 40 + (i * 37) % 420, h = (i * 53) % 360;
+  html.push('<div class="row">' + ('0000' + i).slice(-4) + ' The quick brown fox jumps over the lazy dog 0123456789 sharp text must stay bit-exact after settle ' +
+    '<span class="bar" style="width:' + w + 'px;background:hsl(' + h + ',70%,50%)"></span></div>');
+}
+document.body.innerHTML = html.join('');
+var wheels = 0;
+var base = location.search ? 'WB-M5-' + decodeURIComponent(location.search.slice(1)) + ' ' : '';
+function sz() { document.title = base + 'WB-SIZE:' + window.innerWidth + 'x' + window.innerHeight; }
+if (location.search) sz();
+window.addEventListener('resize', sz);
+window.addEventListener('wheel', function () { wheels++; document.title = 'WB-WHEEL:' + wheels + ':' + Math.round(window.scrollY); }, {passive: true});
+window.addEventListener('scroll', function () { document.title = base + 'WB-SCROLL:' + Math.round(window.scrollY) + ':' + wheels; }, {passive: true});
+</script>
+</body></html>
