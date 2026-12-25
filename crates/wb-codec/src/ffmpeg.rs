@@ -165,10 +165,6 @@ struct Ctx {
 impl Ctx {
     fn open(codec: VideoCodec, kind: BackendKind) -> Result<Self, VideoError> {
         let lib = ff::lib().map_err(VideoError::Unavailable)?;
-        let id = match codec {
-            VideoCodec::Hevc => ff::AV_CODEC_ID_HEVC,
-            VideoCodec::H264 => ff::AV_CODEC_ID_H264,
-        };
         let mut this = Ctx {
             lib,
             codec_ctx: ptr::null_mut(),
@@ -197,7 +193,11 @@ impl Ctx {
                     }
                 }
             } else {
-                (lib.avcodec_find_decoder)(id)
+                let name = match codec {
+                    VideoCodec::Hevc => c"hevc",
+                    VideoCodec::H264 => c"h264",
+                };
+                (lib.avcodec_find_decoder_by_name)(name.as_ptr())
             };
             if dec.is_null() {
                 return Err(VideoError::Unavailable(format!(

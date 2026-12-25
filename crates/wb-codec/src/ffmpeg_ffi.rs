@@ -23,8 +23,6 @@ pub type AVBufferRef = c_void;
 pub type AVDictionary = c_void;
 
 pub const AV_LOG_ERROR: c_int = 16;
-pub const AV_CODEC_ID_H264: c_int = 27;
-pub const AV_CODEC_ID_HEVC: c_int = 172;
 pub const AV_CODEC_FLAG_LOW_DELAY: i64 = 0x0008_0000;
 pub const AV_CODEC_FLAG2_FAST: i64 = 0x0000_0001;
 pub const FF_THREAD_SLICE: i64 = 2;
@@ -141,7 +139,6 @@ pub struct Lib {
     pub av_opt_set: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int,
 
     // libavcodec symbols
-    pub avcodec_find_decoder: unsafe extern "C" fn(c_int) -> *const AVCodec,
     pub avcodec_find_decoder_by_name: unsafe extern "C" fn(*const c_char) -> *const AVCodec,
     pub avcodec_find_encoder_by_name: unsafe extern "C" fn(*const c_char) -> *const AVCodec,
     pub avcodec_alloc_context3: unsafe extern "C" fn(*const AVCodec) -> *mut AVCodecContext,
@@ -283,7 +280,6 @@ fn load_lib() -> Result<Lib, String> {
             av_opt_set_int: sym(h_util, c"av_opt_set_int")?,
             av_opt_set: sym(h_util, c"av_opt_set")?,
 
-            avcodec_find_decoder: sym(h_codec, c"avcodec_find_decoder")?,
             avcodec_find_decoder_by_name: sym(h_codec, c"avcodec_find_decoder_by_name")?,
             avcodec_find_encoder_by_name: sym(h_codec, c"avcodec_find_encoder_by_name")?,
             avcodec_alloc_context3: sym(h_codec, c"avcodec_alloc_context3")?,
