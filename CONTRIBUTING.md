@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **WindowBridge**! Every bug repor
 - **Linux**: Standard C compiler (`gcc`/`clang`), `pkg-config`, and X11/Wayland/XKB development headers:
   ```bash
   # Ubuntu / Debian
-  sudo apt-get install -y build-essential pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libasound2-dev
+  sudo apt-get install -y build-essential pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libasound2-dev ffmpeg libavcodec-dev libavutil-dev
   ```
 
 ## Building & Testing

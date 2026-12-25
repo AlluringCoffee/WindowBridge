@@ -44,7 +44,10 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libasound2-dev
+            libasound2-dev \
+            ffmpeg \
+            libavcodec-dev \
+            libavutil-dev
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
