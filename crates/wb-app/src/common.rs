@@ -496,6 +496,70 @@ pub fn spawn_flags(
     }
 }
 
+/// Resolve the real top-level X11 client window from a `root` child `root_child` (which under
+/// reparenting window managers such as xfwm4, KWin X11, Mutter, Marco, or Openbox is the WM
+/// decoration frame rather than the application's client window).
+///
+/// Walks the subtree breadth-first (bounded to protect against pathological/cyclic trees):
+/// 1. Prefers any window present in `net_client_list` (`_NET_CLIENT_LIST`, authoritative EWMH list)
+///    or `extra_clients` (our own live PiP XIDs, in case a WM omits them from `_NET_CLIENT_LIST`).
+/// 2. Falls back to the shallowest window for which `has_client_props(xid)` is true (e.g. ICCCM
+///    `WM_STATE` or `_NET_WM_PID`) ONLY when `net_client_list` itself is empty (non-EWMH WMs), so
+///    having a live PiP never disables non-EWMH fallback and EWMH WMs never match unmanaged docks.
+#[allow(dead_code)]
+pub fn resolve_x11_client_window<F, G>(
+    root_child: u32,
+    net_client_list: &[u32],
+    extra_clients: &[u32],
+    mut children_of: F,
+    mut has_client_props: G,
+) -> Option<u32>
+where
+    F: FnMut(u32) -> Vec<u32>,
+    G: FnMut(u32) -> bool,
+{
+    use std::collections::{HashSet, VecDeque};
+
+    const MAX_DEPTH: usize = 6;
+    const MAX_VISITED: usize = 128;
+
+    if root_child == 0 {
+        return None;
+    }
+    let allow_prop_fallback = net_client_list.is_empty();
+    let clients: HashSet<u32> = net_client_list
+        .iter()
+        .chain(extra_clients.iter())
+        .copied()
+        .collect();
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
+    visited.insert(root_child);
+    queue.push_back((root_child, 0));
+
+    let mut prop_fallback: Option<u32> = None;
+    while let Some((win, depth)) = queue.pop_front() {
+        if clients.contains(&win) {
+            return Some(win);
+        }
+        if allow_prop_fallback && prop_fallback.is_none() && has_client_props(win) {
+            prop_fallback = Some(win);
+        }
+        if depth >= MAX_DEPTH || visited.len() >= MAX_VISITED {
+            continue;
+        }
+        for child in children_of(win) {
+            if visited.len() >= MAX_VISITED {
+                break;
+            }
+            if child != 0 && visited.insert(child) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    prop_fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,5 +753,102 @@ left_of = { "linux-ai" = "PC-Tim" }
         let encoded = wb_proto::encode(&hover).unwrap();
         assert_eq!(decode_control_datagram(&encoded), Some(hover));
         assert_eq!(decode_control_datagram(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn resolve_x11_client_window_handles_reparenting_non_reparenting_and_fallback() {
+        use std::collections::HashMap;
+
+        // 1. Non-reparenting WM: root child is directly in _NET_CLIENT_LIST.
+        let mut queried = false;
+        let res = resolve_x11_client_window(
+            0x200,
+            &[0x100, 0x200, 0x300],
+            &[],
+            |_| {
+                queried = true;
+                vec![]
+            },
+            |_| false,
+        );
+        assert_eq!(res, Some(0x200));
+        assert!(!queried, "direct match should not need query_tree");
+
+        // 2. Reparenting WM (frame -> [titlebar, close_btn, container -> [client_win]]).
+        let tree: HashMap<u32, Vec<u32>> = HashMap::from([
+            (0x10, vec![0x11, 0x12, 0x13]),
+            (0x13, vec![0x42]),
+            (0x42, vec![0x43]),
+        ]);
+        let res = resolve_x11_client_window(
+            0x10,
+            &[0x99, 0x42],
+            &[],
+            |w| tree.get(&w).cloned().unwrap_or_default(),
+            |w| w == 0x11 || w == 0x42,
+        );
+        assert_eq!(
+            res,
+            Some(0x42),
+            "EWMH _NET_CLIENT_LIST match must win over frame child"
+        );
+
+        // 3. Fallback when _NET_CLIENT_LIST is unavailable: match WM_STATE / _NET_WM_PID,
+        //    even when live PiP extra_clients is non-empty!
+        let res = resolve_x11_client_window(
+            0x10,
+            &[],
+            &[0x777],
+            |w| tree.get(&w).cloned().unwrap_or_default(),
+            |w| w == 0x42,
+        );
+        assert_eq!(
+            res,
+            Some(0x42),
+            "live PiP extra_clients must not disable non-EWMH property fallback"
+        );
+
+        // 3b. EWMH WM where our own live PiP (0x42) is omitted from _NET_CLIENT_LIST but present
+        //     in extra_clients: resolves 0x42 without enabling unmanaged property fallback.
+        let res = resolve_x11_client_window(
+            0x10,
+            &[0x99],
+            &[0x42],
+            |w| tree.get(&w).cloned().unwrap_or_default(),
+            |_| false,
+        );
+        assert_eq!(res, Some(0x42));
+
+        // 4. Unmanaged window / dock / panel on an EWMH WM (non-empty _NET_CLIENT_LIST):
+        //    must return None even when the dock/panel itself carries _NET_WM_PID / WM_STATE.
+        let mut probed_props = false;
+        let res = resolve_x11_client_window(
+            0x10,
+            &[0x99],
+            &[0x777],
+            |w| tree.get(&w).cloned().unwrap_or_default(),
+            |_| {
+                probed_props = true;
+                true
+            },
+        );
+        assert_eq!(res, None);
+        assert!(
+            !probed_props,
+            "EWMH _NET_CLIENT_LIST non-empty must not fall back to unmanaged/dock windows"
+        );
+
+        // 5. Cycle protection: never loops infinitely.
+        let cyclic: HashMap<u32, Vec<u32>> = HashMap::from([(1, vec![2]), (2, vec![1])]);
+        assert_eq!(
+            resolve_x11_client_window(
+                1,
+                &[],
+                &[],
+                |w| cyclic.get(&w).cloned().unwrap_or_default(),
+                |_| false,
+            ),
+            None
+        );
     }
 }

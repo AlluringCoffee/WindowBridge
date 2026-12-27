@@ -530,6 +530,237 @@ mod tests {
         assert_eq!((seg.peer_start_bp, seg.peer_end_bp), (0, BP_MAX));
         assert!(in_segment(2000, 2160, seg.my_start_bp, seg.my_end_bp));
     }
+
+    #[test]
+    fn pip_drag_return_matches_only_home_edge_and_rejects_false_positives() {
+        let desktop = [0, 0, 3440, 1440];
+
+        // 1. Right-facing home PC (win-desk is right of linux-desk): drag PiP from middle past right edge.
+        assert!(detect_pip_drag_return(
+            desktop,
+            [1800, 200, 960, 540],
+            [2600, 200, 960, 540], // right = 3560 (+120 overhang)
+            Some((3438, 220)),
+            Edge::Right,
+            false,
+        ));
+        // Docked flush on right edge, pushed 60 px past right edge -> return.
+        assert!(detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2540, 200, 960, 540], // right = 3500 (+60 overhang)
+            None,
+            Edge::Right,
+            false,
+        ));
+        // Docked flush on right edge, pushed 20 px past right edge with cursor at seam -> return.
+        assert!(detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2500, 200, 960, 540], // right = 3460 (+20 overhang)
+            Some((3436, 220)),
+            Edge::Right,
+            false,
+        ));
+
+        // 2. All other edges: Left, Top, Bottom.
+        assert!(detect_pip_drag_return(
+            desktop,
+            [200, 200, 960, 540],
+            [-90, 200, 960, 540],
+            Some((2, 220)),
+            Edge::Left,
+            false,
+        ));
+        assert!(detect_pip_drag_return(
+            desktop,
+            [600, 200, 960, 540],
+            [600, -85, 960, 540],
+            Some((900, 3)),
+            Edge::Top,
+            false,
+        ));
+        assert!(detect_pip_drag_return(
+            desktop,
+            [600, 600, 960, 540],
+            [600, 990, 960, 540], // bottom = 1530 (+90 overhang)
+            Some((900, 1437)),
+            Edge::Bottom,
+            false,
+        ));
+
+        // 3. Wrong edge (dragged across Left/Top/Bottom when home is Right) -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [200, 200, 960, 540],
+            [-120, 200, 960, 540],
+            Some((2, 220)),
+            Edge::Right,
+            false,
+        ));
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [600, 200, 960, 540],
+            [600, -100, 960, 540],
+            Some((900, 2)),
+            Edge::Right,
+            false,
+        ));
+
+        // 4. Vertical reposition along the docked home edge -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 100, 960, 540],
+            [2480, 500, 960, 540],
+            Some((2900, 520)),
+            Edge::Right,
+            false,
+        ));
+
+        // 5. Stationary title-bar click on unclamped desktop -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2480, 200, 960, 540],
+            Some((3439, 210)),
+            Edge::Right,
+            false,
+        ));
+
+        // 6. Dragging inward away from the home edge -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2500, 200, 960, 540],
+            [2400, 200, 960, 540],
+            Some((2800, 220)),
+            Edge::Right,
+            false,
+        ));
+
+        // 7. Resize near the home edge -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2560, 200, 1020, 540],
+            Some((3439, 220)),
+            Edge::Right,
+            false,
+        ));
+
+        // 8. Small nudge (< 16 px overhang) -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2490, 200, 960, 540],
+            Some((3438, 220)),
+            Edge::Right,
+            false,
+        ));
+
+        // 9. Edge-clamped WM (e.g. KDE Wayland): window stops flush at edge while cursor hits seam.
+        assert!(detect_pip_drag_return(
+            desktop,
+            [1800, 200, 960, 540],
+            [2480, 200, 960, 540],
+            Some((3439, 220)),
+            Edge::Right,
+            true,
+        ));
+        assert!(detect_pip_drag_return(
+            desktop,
+            [2480, 200, 960, 540],
+            [2480, 200, 960, 540],
+            Some((3439, 220)),
+            Edge::Right,
+            true,
+        ));
+        // Clamped vertical slide with cursor in middle of title bar -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 100, 960, 540],
+            [2480, 500, 960, 540],
+            Some((2950, 520)),
+            Edge::Right,
+            true,
+        ));
+        // Clamped drag to wrong edge -> false.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [1000, 200, 960, 540],
+            [0, 200, 960, 540],
+            Some((0, 220)),
+            Edge::Right,
+            true,
+        ));
+
+        // 10. Multi-monitor negative coordinates: internal monitor boundary does not return,
+        //     outer home edge does.
+        let multi = [-1920, 0, 5760, 2160];
+        assert!(!detect_pip_drag_return(
+            multi,
+            [200, 200, 960, 540],
+            [-120, 200, 960, 540],
+            Some((2, 220)),
+            Edge::Left,
+            false,
+        ));
+        assert!(detect_pip_drag_return(
+            multi,
+            [-1700, 200, 960, 540],
+            [-2020, 200, 960, 540],
+            Some((-1918, 220)),
+            Edge::Left,
+            false,
+        ));
+
+        // 11. Invalid dimensions rejected.
+        assert!(!detect_pip_drag_return(
+            [0, 0, 0, 1440],
+            [200, 200, 960, 540],
+            [-100, 200, 960, 540],
+            None,
+            Edge::Left,
+            false,
+        ));
+
+        // 12. Diagonal corner drag crossing both Left and Bottom returns when home is Bottom
+        //     (must not be masked by fixed Left-first priority in detect_window_drag_seam).
+        assert!(detect_pip_drag_return(
+            desktop,
+            [50, 800, 960, 540],
+            [-90, 1020, 960, 540], // left overhang +90, bottom = 1560 (+120 overhang)
+            Some((100, 1438)),
+            Edge::Bottom,
+            false,
+        ));
+        assert!(detect_pip_drag_return(
+            desktop,
+            [50, 100, 960, 540],
+            [-90, -100, 960, 540], // left overhang +90, top overhang +100
+            Some((100, 2)),
+            Edge::Top,
+            false,
+        ));
+
+        // 13. Edge-clamped WM: dragging inward from slight overhang or sliding vertically along
+        //     the docked edge must NOT return even if the cursor grazes the edge strip.
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2500, 200, 960, 540], // started with +20 overhang
+            [2480, 200, 960, 540], // moved inward -20 to flush
+            Some((3436, 220)),
+            Edge::Right,
+            true,
+        ));
+        assert!(!detect_pip_drag_return(
+            desktop,
+            [2480, 100, 960, 540],
+            [2480, 300, 960, 540], // 200 px vertical slide along docked right edge
+            Some((3436, 320)),
+            Edge::Right,
+            true,
+        ));
+    }
 }
 
 /// Result of dragging a window across a monitor seam.
@@ -541,9 +772,94 @@ pub struct DragCrossing {
     pub ortho_px: i32,
 }
 
+/// Detects whether an OS edge-tile / Aero-Snap action resized a window flush against `edge`
+/// while the pointer was inside the `8 px` screen border strip. Strictly requires both a size
+/// change and an edge-tile geometry (`nh >= 75% dh` and `nw in 33%..67% dw` for Left/Right,
+/// with `(nh - oh).abs() > 16` so manual horizontal border resizing is never misclassified).
+fn is_edge_tile_snap(
+    desktop: [i32; 4],
+    old_win: [i32; 4],
+    new_win: [i32; 4],
+    cursor: Option<(i32, i32)>,
+    edge: Edge,
+) -> bool {
+    let [dx, dy, dw, dh] = desktop;
+    let [_, _, ow, oh] = old_win;
+    let [nx, ny, nw, nh] = new_win;
+    if dw <= 0 || dh <= 0 || nw <= 0 || nh <= 0 {
+        return false;
+    }
+    if (nw - ow).abs() <= 32 && (nh - oh).abs() <= 32 {
+        return false;
+    }
+    match edge {
+        Edge::Left => {
+            cursor.is_some_and(|(cx, _)| cx <= dx + 8)
+                && (nx - dx).abs() <= 8
+                && (nh - oh).abs() > 16
+                && nh >= (dh * 3) / 4
+                && nw >= dw / 3
+                && nw <= (dw * 2) / 3
+        }
+        Edge::Right => {
+            cursor.is_some_and(|(cx, _)| cx >= dx + dw - 8)
+                && ((nx + nw) - (dx + dw)).abs() <= 8
+                && (nh - oh).abs() > 16
+                && nh >= (dh * 3) / 4
+                && nw >= dw / 3
+                && nw <= (dw * 2) / 3
+        }
+        Edge::Top => {
+            cursor.is_some_and(|(_, cy)| cy <= dy + 8)
+                && (ny - dy).abs() <= 8
+                && (nw - ow).abs() > 32
+                && (nh - oh).abs() > 32
+                && nw >= (dw * 7) / 8
+                && nh >= (dh * 3) / 4
+        }
+        Edge::Bottom => false,
+    }
+}
+
+/// Returns the **viewer's** edge facing `me` (`Left -> Right`, `Right -> Left`, `Top -> Bottom`,
+/// `Bottom -> Top`) derived from the 2D screen map, so vertically stacked (`Top`/`Bottom`) and
+/// horizontal (`Left`/`Right`) peers both dock PiPs and detect drag-to-return on the exact seam.
+pub fn viewer_home_edge(me: &MapNode, peer: &MapNode, gap_tol: i32) -> Option<Edge> {
+    let mut p = peer.clone();
+    p.accept_input = true;
+    let single = [p];
+    let segs = compute_segments(me, &single, gap_tol);
+    let my_edge = if let Some(s) = segs.first() {
+        s.edge
+    } else {
+        let mut best: Option<(Edge, i64)> = None;
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            if peer_in_direction(me, &single, edge).is_some() {
+                let score = match edge {
+                    Edge::Left => i64::from(me.x - (peer.x + peer.w())),
+                    Edge::Right => i64::from(peer.x - (me.x + me.w())),
+                    Edge::Top => i64::from(me.y - (peer.y + peer.h())),
+                    Edge::Bottom => i64::from(peer.y - (me.y + me.h())),
+                };
+                if best.is_none_or(|(_, b)| score > b) {
+                    best = Some((edge, score));
+                }
+            }
+        }
+        best?.0
+    };
+    Some(match my_edge {
+        Edge::Left => Edge::Right,
+        Edge::Right => Edge::Left,
+        Edge::Top => Edge::Bottom,
+        Edge::Bottom => Edge::Top,
+    })
+}
+
 /// Detects whether moving a window from `old_win` to `new_win` (`[x, y, w, h]`) crossed an outer
-/// edge of `desktop` (`[dx, dy, dw, dh]`). Rejects maximized windows, Aero-snap resizes, and tiny
-/// nudges.
+/// edge of `desktop` (`[dx, dy, dw, dh]`). Rejects maximized windows, manual border resizes, and
+/// tiny nudges, while tolerating Left/Right OS edge-tile snaps (Windows Aero Snap / XFCE
+/// `tile_on_move`) when the cursor is pushed into the screen border.
 pub fn detect_window_drag_seam(
     desktop: [i32; 4],
     old_win: [i32; 4],
@@ -557,9 +873,6 @@ pub fn detect_window_drag_seam(
     if zoomed || dw <= 0 || dh <= 0 || nw <= 0 || nh <= 0 {
         return None;
     }
-    if (nw - ow).abs() > 8 || (nh - oh).abs() > 8 {
-        return None;
-    }
     let ortho_y = cursor
         .map(|(_, cy)| cy - dy)
         .unwrap_or_else(|| (ny + nh / 2) - dy)
@@ -568,6 +881,22 @@ pub fn detect_window_drag_seam(
         .map(|(cx, _)| cx - dx)
         .unwrap_or_else(|| (nx + nw / 2) - dx)
         .clamp(0, dw - 1);
+
+    if (nw - ow).abs() > 8 || (nh - oh).abs() > 8 {
+        if is_edge_tile_snap(desktop, old_win, new_win, cursor, Edge::Left) {
+            return Some(DragCrossing {
+                edge: Edge::Left,
+                ortho_px: ortho_y,
+            });
+        }
+        if is_edge_tile_snap(desktop, old_win, new_win, cursor, Edge::Right) {
+            return Some(DragCrossing {
+                edge: Edge::Right,
+                ortho_px: ortho_y,
+            });
+        }
+        return None;
+    }
 
     if nx <= ox - 24
         && (nx <= dx - 80 || (nx <= dx - 16 && cursor.is_some_and(|(cx, _)| cx <= dx + 8)))
@@ -637,4 +966,172 @@ pub fn window_peer_at_edge<'a>(
             .find(|p| p.accept_windows && p.device_id.eq_ignore_ascii_case(&seg.device_id));
     }
     peer_in_direction(me, peers, edge).filter(|p| p.accept_windows)
+}
+
+/// Detects whether dragging a received PiP window from `old_win` to `new_win` (`[x, y, w, h]`)
+/// pushed it back across `home_edge` of `desktop` (`[dx, dy, dw, dh]`) so the window should return
+/// to its home PC.
+///
+/// Rejects resizes, drags across other edges, inward drags, vertical/horizontal slides along the
+/// docked edge, and (when `edge_clamped == false`) stationary title-bar clicks. Set `edge_clamped`
+/// to `true` on compositors (such as KWin Wayland) that clamp dragged window geometry to screen
+/// borders even while the pointer pushes against the edge.
+pub fn detect_pip_drag_return(
+    desktop: [i32; 4],
+    old_win: [i32; 4],
+    new_win: [i32; 4],
+    cursor: Option<(i32, i32)>,
+    home_edge: Edge,
+    edge_clamped: bool,
+) -> bool {
+    let [dx, dy, dw, dh] = desktop;
+    let [ox, oy, ow, oh] = old_win;
+    let [nx, ny, nw, nh] = new_win;
+    if dw <= 0 || dh <= 0 || nw <= 0 || nh <= 0 {
+        return false;
+    }
+    if (nw - ow).abs() > 8 || (nh - oh).abs() > 8 {
+        return is_edge_tile_snap(desktop, old_win, new_win, cursor, home_edge);
+    }
+
+    // Overhang past `home_edge`, signed motion toward `home_edge` (positive = toward home),
+    // and orthogonal displacement along `home_edge`.
+    let (moved_toward, moved_along, overhang, started_flush, ended_flush, cursor_at_edge) =
+        match home_edge {
+            Edge::Left => (
+                ox - nx,
+                (ny - oy).abs(),
+                dx - nx,
+                ox <= dx + 4,
+                nx <= dx + 4,
+                cursor.is_some_and(|(cx, _)| cx <= dx + 8),
+            ),
+            Edge::Right => (
+                nx - ox,
+                (ny - oy).abs(),
+                (nx + nw) - (dx + dw),
+                ox + ow >= dx + dw - 4,
+                nx + nw >= dx + dw - 4,
+                cursor.is_some_and(|(cx, _)| cx >= dx + dw - 8),
+            ),
+            Edge::Top => (
+                oy - ny,
+                (nx - ox).abs(),
+                dy - ny,
+                oy <= dy + 4,
+                ny <= dy + 4,
+                cursor.is_some_and(|(_, cy)| cy <= dy + 8),
+            ),
+            Edge::Bottom => (
+                ny - oy,
+                (nx - ox).abs(),
+                (ny + nh) - (dy + dh),
+                oy + oh >= dy + dh - 4,
+                ny + nh >= dy + dh - 4,
+                cursor.is_some_and(|(_, cy)| cy >= dy + dh - 8),
+            ),
+        };
+
+    // Unclamped desktops (Windows / X11): a PiP pushed outward past its home edge, or dragged
+    // from the interior until border-snapping (e.g. xfwm4 `snap_to_border`) stops it flush while
+    // the pointer is inside the screen border strip.
+    if moved_toward >= 16 && (overhang >= 48 || (overhang >= 4 && cursor_at_edge)) {
+        return true;
+    }
+    if ended_flush && cursor_at_edge && moved_toward >= 24 {
+        return true;
+    }
+
+    // Edge-clamped compositors (e.g. KWin Wayland): window ends flush against `home_edge` and
+    // the pointer reached the edge strip, either after moving toward `home_edge` or pushing out
+    // from a docked flush position (without dragging inward or sliding far along the edge).
+    if edge_clamped
+        && ended_flush
+        && cursor_at_edge
+        && (moved_toward >= 8 || (started_flush && moved_toward >= 0 && moved_along <= 32))
+    {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod drag_v17_tests {
+    use super::*;
+
+    fn node(id: &str, x: i32, y: i32, w: u32, h: u32) -> MapNode {
+        MapNode {
+            device_id: id.into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            accept_input: true,
+            accept_windows: true,
+            share_clipboard: true,
+            slot: 0,
+        }
+    }
+
+    #[test]
+    fn viewer_home_edge_covers_all_four_2d_directions() {
+        let me = node("me", 0, 0, 1920, 1080);
+        assert_eq!(
+            viewer_home_edge(&me, &node("l", -1920, 0, 1920, 1080), DEFAULT_GAP_TOL),
+            Some(Edge::Right)
+        );
+        assert_eq!(
+            viewer_home_edge(&me, &node("r", 1920, 0, 1920, 1080), DEFAULT_GAP_TOL),
+            Some(Edge::Left)
+        );
+        assert_eq!(
+            viewer_home_edge(&me, &node("t", 0, -1080, 1920, 1080), DEFAULT_GAP_TOL),
+            Some(Edge::Bottom)
+        );
+        assert_eq!(
+            viewer_home_edge(&me, &node("b", 0, 1080, 1920, 1080), DEFAULT_GAP_TOL),
+            Some(Edge::Top)
+        );
+    }
+
+    #[test]
+    fn edge_tile_snap_accepted_for_drag_and_rejected_for_manual_resize() {
+        let desk = [0, 0, 3840, 2160];
+        let old = [600, 300, 900, 650];
+        // Windows 11 Aero Snap / xfwm4 tile_on_move to left half at cx=0
+        let tiled_left = [0, 0, 1920, 2112];
+        assert!(detect_window_drag_seam(desk, old, tiled_left, Some((0, 400)), false).is_some());
+        assert!(detect_pip_drag_return(
+            desk,
+            old,
+            tiled_left,
+            Some((0, 400)),
+            Edge::Left,
+            false
+        ));
+        // Manual left-border resize (height unchanged!) MUST be rejected
+        let manual_resize = [0, 300, 1500, 650];
+        assert!(detect_window_drag_seam(desk, old, manual_resize, Some((0, 400)), false).is_none());
+        assert!(!detect_pip_drag_return(
+            desk,
+            old,
+            manual_resize,
+            Some((0, 400)),
+            Edge::Left,
+            false
+        ));
+        // xfwm4 snap_to_border interior-to-flush drag (overhang=0, cursor at right edge)
+        let desk_x = [0, 0, 3440, 1440];
+        let pip_old = [1800, 300, 800, 600];
+        let pip_flush = [2640, 300, 800, 600];
+        assert!(detect_pip_drag_return(
+            desk_x,
+            pip_old,
+            pip_flush,
+            Some((3439, 320)),
+            Edge::Right,
+            false
+        ));
+    }
 }

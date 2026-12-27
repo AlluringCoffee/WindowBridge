@@ -80,6 +80,7 @@ enum WinViewerEv {
 
 struct PipRec {
     hwnd: Option<u64>,
+    edge: Edge,
 }
 
 struct PendingPlace {
@@ -135,7 +136,13 @@ impl PipHost for WinHost {
             let mut pips = lock(&self.ctx.pips);
             let hwnds: Vec<u64> = pips.values().filter_map(|r| r.hwnd).collect();
             let is_pip = prev_fg.is_some_and(|fg| hwnds.contains(&fg));
-            pips.insert(s.lease_id, PipRec { hwnd: None });
+            pips.insert(
+                s.lease_id,
+                PipRec {
+                    hwnd: None,
+                    edge: s.edge,
+                },
+            );
             (hwnds, is_pip)
         };
         self.lease = Some(s.lease_id);
@@ -353,6 +360,14 @@ impl Registry {
             return;
         };
         match ev {
+            UserEvent::Spawn(s) => {
+                r.lease_id = s.lease_id;
+                r.title = s.title.clone();
+                r.origin = s.origin_name.clone();
+                r.process = s.process_name.clone();
+                r.spawn_us = now_us();
+                r.state = "lease";
+            }
             UserEvent::Disconnected { reason } => {
                 r.state = "disconnected";
                 r.end_reason = Some(reason.clone());
@@ -363,6 +378,17 @@ impl Registry {
             }
             _ => {}
         }
+    }
+
+    fn close_lease_id(&self, lease_id: u64, reason: EndReason) -> bool {
+        if let Some(rec) = self
+            .live
+            .values()
+            .find(|s| s.lease_id == lease_id && s.state == "lease")
+        {
+            return rec.cmd_tx.send(Cmd::Close(reason)).is_ok();
+        }
+        false
     }
 
     fn finish(&mut self, slot: u64) {
@@ -755,23 +781,32 @@ pub fn is_our_pip(hwnd: u64) -> bool {
     is_pip_live(&h.ctx, hwnd)
 }
 
-/// Return a specific inbound PiP lease (`true` if found).
-pub fn return_lease(lease_hex: &str) -> bool {
+/// If `hwnd` is one of our live PiP windows, return its `(lease_id, home_edge)` so dragging it
+/// back across `home_edge` can return the window to its home PC.
+pub fn pip_info_for_hwnd(hwnd: u64) -> Option<(u64, Edge)> {
+    let Some(Ok(h)) = VIEWER.get() else {
+        return None;
+    };
+    lock(&h.ctx.pips)
+        .iter()
+        .find(|(_, rec)| rec.hwnd == Some(hwnd))
+        .map(|(&lease_id, rec)| (lease_id, rec.edge))
+}
+
+/// Return a specific inbound PiP lease by numeric id (`true` if found).
+pub fn return_lease_id(lease_id: u64) -> bool {
     let Some(Ok(h)) = VIEWER.get() else {
         return false;
     };
+    lock(&h.reg).close_lease_id(lease_id, EndReason::UserReturn)
+}
+
+/// Return a specific inbound PiP lease (`true` if found).
+pub fn return_lease(lease_hex: &str) -> bool {
     let Ok(id) = u64::from_str_radix(lease_hex.trim(), 16) else {
         return false;
     };
-    let r = lock(&h.reg);
-    if let Some(rec) = r
-        .live
-        .values()
-        .find(|s| s.lease_id == id && s.state == "lease")
-    {
-        return rec.cmd_tx.send(Cmd::Close(EndReason::UserReturn)).is_ok();
-    }
-    false
+    return_lease_id(id)
 }
 
 /// Return the focused Windows PiP if one has focus, otherwise the newest inbound PiP.
@@ -879,5 +914,60 @@ mod tests {
         assert_ne!((first.x, first.y), (second.x, second.y));
         assert!(second.y >= work.y);
         assert!(second.y + second.h as i32 <= work.y + work.h as i32);
+    }
+
+    #[test]
+    fn mux_inbound_record_transitions_to_lease_on_spawn_and_returns_by_id() {
+        let mut reg = Registry::default();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        reg.live.insert(
+            1,
+            InboundRec {
+                slot: 1,
+                peer_addr: "192.0.2.20:49200".into(),
+                stats: Arc::new(AppStats::new("viewer")),
+                cmd_tx,
+                lease_id: 0xfeed_beef,
+                title: String::new(),
+                origin: String::new(),
+                process: String::new(),
+                spawn_us: 0,
+                state: "connected",
+                end_reason: None,
+                ended_us: 0,
+                hud: None,
+            },
+        );
+        assert!(
+            !reg.close_lease_id(0xfeed_beef, EndReason::UserReturn),
+            "pre-spawn connected slot must not be treated as an active lease"
+        );
+        reg.on_event(
+            1,
+            &UserEvent::Spawn(SpawnInfo {
+                lease_id: 0xfeed_beef,
+                origin_name: "linux-desk".into(),
+                origin_os: wb_proto::Os::Linux,
+                process_name: "mousepad".into(),
+                title: "Notes".into(),
+                width: 800,
+                height: 600,
+                y_ratio: 0.5,
+                edge: Edge::Left,
+                view_only: false,
+                raw_keys: false,
+            }),
+        );
+        let rec = reg.live.get(&1).unwrap();
+        assert_eq!(rec.state, "lease");
+        assert_eq!(rec.origin, "linux-desk");
+        assert_eq!(rec.process, "mousepad");
+        assert_eq!(rec.title, "Notes");
+        assert!(rec.spawn_us > 0);
+        assert!(reg.close_lease_id(0xfeed_beef, EndReason::UserReturn));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Close(EndReason::UserReturn))
+        ));
     }
 }

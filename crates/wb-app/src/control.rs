@@ -12,12 +12,38 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use wb_core::journal::ParkStrategy;
 
+/// Optional `WB_INSTANCE` isolation suffix (`""` when unset; `"-<sanitized>"` when set) so
+/// test/soak harnesses never collide with an installed WindowBridge instance's control pipe/socket.
+pub fn instance_suffix_from(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return String::new();
+    };
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        String::new()
+    } else {
+        format!("-{clean}")
+    }
+}
+
+pub fn instance_suffix() -> String {
+    instance_suffix_from(std::env::var("WB_INSTANCE").ok().as_deref())
+}
+
 #[cfg(windows)]
-pub const PIPE: &str = r"\\.\pipe\windowbridge-control";
-/// The viewer role's debug endpoint (`input`, `pip-size`, `pip-resize`): a separate pipe so a viewer and an
-/// origin agent can run on one machine.
+pub fn pipe_name() -> String {
+    format!(r"\\.\pipe\windowbridge-control{}", instance_suffix())
+}
+
 #[cfg(windows)]
-pub const PIPE_VIEWER: &str = r"\\.\pipe\windowbridge-viewer-control";
+pub fn viewer_pipe_name() -> String {
+    format!(r"\\.\pipe\windowbridge-viewer-control{}", instance_suffix())
+}
+
 const MAX_LINE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,13 +235,13 @@ where
 /// inside a tokio runtime context.
 #[cfg(windows)]
 pub fn bind() -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    bind_at(PIPE)
+    bind_at(&pipe_name())
 }
 
 /// [`bind`] for the viewer debug endpoint.
 #[cfg(windows)]
 pub fn bind_viewer() -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    bind_at(PIPE_VIEWER)
+    bind_at(&viewer_pipe_name())
 }
 
 #[cfg(windows)]
@@ -235,17 +261,17 @@ pub async fn serve(
     deliver: impl Fn(Incoming) + Send + Sync + Clone + 'static,
     flushed: impl Fn(&Request, &Value) + Send + Sync + Clone + 'static,
 ) {
-    serve_at(PIPE, first, deliver, flushed).await
+    serve_at(pipe_name(), first, deliver, flushed).await
 }
 
-/// [`serve`] for [`ViewerRequest`]s on [`PIPE_VIEWER`].
+/// [`serve`] for [`ViewerRequest`]s on the viewer debug pipe.
 #[cfg(windows)]
 pub async fn serve_viewer(
     first: tokio::net::windows::named_pipe::NamedPipeServer,
     deliver: impl Fn(Incoming<ViewerRequest>) + Send + Sync + Clone + 'static,
 ) {
     serve_at(
-        PIPE_VIEWER,
+        viewer_pipe_name(),
         first,
         deliver,
         |_: &ViewerRequest, _: &Value| {},
@@ -255,7 +281,7 @@ pub async fn serve_viewer(
 
 #[cfg(windows)]
 async fn serve_at<R>(
-    name: &'static str,
+    name: String,
     first: tokio::net::windows::named_pipe::NamedPipeServer,
     deliver: impl Fn(Incoming<R>) + Send + Sync + Clone + 'static,
     flushed: impl Fn(&R, &Value) + Send + Sync + Clone + 'static,
@@ -272,7 +298,7 @@ async fn serve_at<R>(
         let conn = server;
         server = match ServerOptions::new()
             .reject_remote_clients(true)
-            .create(name)
+            .create(&name)
         {
             Ok(s) => s,
             Err(e) => {
@@ -288,13 +314,16 @@ async fn serve_at<R>(
 /// Unix control socket path.
 #[cfg(unix)]
 pub fn socket_path() -> std::path::PathBuf {
-    runtime_dir().join("windowbridge-control.sock")
+    runtime_dir().join(format!("windowbridge-control{}.sock", instance_suffix()))
 }
 
 /// Unix viewer debug socket path (`input`, `pip-size`, `pip-resize`).
 #[cfg(unix)]
 pub fn viewer_socket_path() -> std::path::PathBuf {
-    runtime_dir().join("windowbridge-viewer-control.sock")
+    runtime_dir().join(format!(
+        "windowbridge-viewer-control{}.sock",
+        instance_suffix()
+    ))
 }
 
 #[cfg(unix)]
@@ -367,13 +396,13 @@ async fn serve_at<R>(
 /// Client: send one request, return the reply (blocking; retries a busy pipe for 3 s).
 #[cfg(windows)]
 pub fn request(req: &Request) -> Result<Value> {
-    request_pipe(PIPE, req)
+    request_pipe(&pipe_name(), req)
 }
 
 /// Client for the viewer debug endpoint (`input`, `pip-size`, `pip-resize`).
 #[cfg(windows)]
 pub fn request_viewer(req: &ViewerRequest) -> Result<Value> {
-    request_pipe(PIPE_VIEWER, req)
+    request_pipe(&viewer_pipe_name(), req)
 }
 
 #[cfg(windows)]
@@ -653,6 +682,17 @@ mod tests {
                 .unwrap();
         assert_eq!(s.len(), 2);
         assert_eq!((s[0].delay_ms, s[1].delay_ms), (2, 5));
+    }
+
+    #[test]
+    fn instance_suffix_sanitizes() {
+        assert_eq!(instance_suffix_from(None), "");
+        assert_eq!(instance_suffix_from(Some("")), "");
+        assert_eq!(instance_suffix_from(Some("///")), "");
+        assert_eq!(instance_suffix_from(Some("soak-123_abc")), "-soak-123_abc");
+        assert_eq!(instance_suffix_from(Some("a/b:c d")), "-abcd");
+        let long = "x".repeat(80);
+        assert_eq!(instance_suffix_from(Some(&long)).len(), 49); // '-' + 48
     }
 
     #[test]

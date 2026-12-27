@@ -80,10 +80,24 @@ impl KwinBridge {
             .build()
             .await
             .map_err(|e| anyhow!("D-Bus session connection: {e}"))?;
+        let inst_clean: String = std::env::var("WB_INSTANCE")
+            .ok()
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(40)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bus_name = if inst_clean.is_empty() {
+            AGENT_NAME.to_string()
+        } else {
+            format!("{AGENT_NAME}.inst_{inst_clean}")
+        };
         // Request the name ourselves with DoNotQueue: the builder's `.name()` queues behind an
         // existing owner and still reports success.
         let reply = conn
-            .request_name_with_flags(AGENT_NAME, zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
+            .request_name_with_flags(bus_name.as_str(), zbus::fdo::RequestNameFlags::DO_NOT_QUEUE)
             .await
             .map_err(name_error)?;
         if !matches!(
@@ -95,7 +109,11 @@ impl KwinBridge {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .context("XDG_RUNTIME_DIR is not set")?;
-        let dir = runtime.join("windowbridge");
+        let dir = if inst_clean.is_empty() {
+            runtime.join("windowbridge")
+        } else {
+            runtime.join(format!("windowbridge-{inst_clean}"))
+        };
         {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()

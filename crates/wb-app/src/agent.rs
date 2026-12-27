@@ -1071,6 +1071,10 @@ impl Drop for Reservation {
     }
 }
 
+fn skip_drag_teleport_for_own_window(is_pip: bool, window_pid: Option<u32>, own_pid: u32) -> bool {
+    is_pip || window_pid == Some(own_pid)
+}
+
 impl Agent {
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
@@ -1185,7 +1189,44 @@ impl Agent {
 
     fn on_move_size(&mut self, hwnd: u64, end: bool) {
         let root = hooks::root_window(hwnd);
-        if hooks::is_shell_or_desktop(root) || crate::win_viewer::is_our_pip(root) {
+        if hooks::is_shell_or_desktop(root) {
+            return;
+        }
+        // Dragging a received PiP back across the edge facing its home PC returns the window.
+        if let Some((lease_id, home_edge)) = crate::win_viewer::pip_info_for_hwnd(root) {
+            if !end {
+                self.drag_origin = hooks::window_frame_rect(root).map(|r| (root, r));
+                return;
+            }
+            let Some((orig_hwnd, old_rect)) = self.drag_origin.take() else {
+                return;
+            };
+            if orig_hwnd != root {
+                return;
+            }
+            let Some(new_rect) = hooks::window_frame_rect(root) else {
+                return;
+            };
+            let desktop = hooks::virtual_desktop_rect();
+            let cursor = hooks::cursor_pos();
+            if wb_core::map::detect_pip_drag_return(
+                desktop, old_rect, new_rect, cursor, home_edge, false,
+            ) {
+                info!(
+                    hwnd = root,
+                    lease_id = format_args!("{lease_id:016x}"),
+                    edge = ?home_edge,
+                    "PiP dragged back across home edge: returning window"
+                );
+                crate::win_viewer::return_lease_id(lease_id);
+            }
+            return;
+        }
+        if skip_drag_teleport_for_own_window(
+            crate::win_viewer::is_our_pip(root),
+            wb_win32::window_info(root).map(|i| i.pid),
+            std::process::id(),
+        ) {
             return;
         }
         if !end {
@@ -1242,8 +1283,9 @@ impl Agent {
             };
             p.to_owned()
         };
-        // Restore clean pre-drag coordinates before park::snapshot so Return puts it back on-screen.
-        hooks::move_window_xy(root, old_rect[0], old_rect[1]);
+        // Restore clean pre-drag coordinates (and size if Windows Aero Snap resized it) before
+        // park::snapshot so Return puts it back on-screen at its exact pre-drag geometry.
+        hooks::restore_window_rect(root, old_rect);
         match self.hotkey_teleport_named(Instant::now(), &peer_name, Some(root), "drag-seam") {
             Ok(_) => {
                 info!(hwnd = root, peer = %peer_name, edge = ?cross.edge, "drag-to-teleport succeeded")
@@ -1678,19 +1720,38 @@ impl Agent {
                 "waited for the next idle connection"
             );
         }
-        // The PiP docks at the viewer's edge that faces us: peer on our left -> its right edge.
-        let side = self
-            .layout
-            .side_of(&name)
-            .or_else(|| label.as_deref().and_then(|l| self.layout.side_of(l)))
-            .or(match sel {
-                PeerSel::Side(x) => Some(peer_side(*x)),
-                _ => None,
+        // The PiP docks at the viewer's edge that faces us: prefer the 2D screen map (supports
+        // Left/Right/Top/Bottom), falling back to legacy 1D `layout`.
+        let edge = crate::desk::global()
+            .and_then(|d| {
+                let df = d.desk_file();
+                let nodes = df.map_nodes();
+                let me = nodes.first()?;
+                let target = nodes[1..].iter().find(|n| {
+                    n.device_id.eq_ignore_ascii_case(&device_id)
+                        || df.member(&n.device_id).is_some_and(|m| {
+                            m.name.eq_ignore_ascii_case(&name)
+                                || label
+                                    .as_deref()
+                                    .is_some_and(|l| m.name.eq_ignore_ascii_case(l))
+                        })
+                })?;
+                wb_core::map::viewer_home_edge(me, target, wb_core::map::DEFAULT_GAP_TOL)
+            })
+            .unwrap_or_else(|| {
+                let side = self
+                    .layout
+                    .side_of(&name)
+                    .or_else(|| label.as_deref().and_then(|l| self.layout.side_of(l)))
+                    .or(match sel {
+                        PeerSel::Side(x) => Some(peer_side(*x)),
+                        _ => None,
+                    });
+                match side {
+                    Some(PeerSide::Right) => Edge::Left,
+                    _ => Edge::Right,
+                }
             });
-        let edge = match side {
-            Some(PeerSide::Right) => Edge::Left,
-            _ => Edge::Right,
-        };
         let res = Reservation {
             peers: self.peers.clone(),
             peer_id,
@@ -4892,5 +4953,13 @@ mod tests {
         assert!(!peer_rate_limited(None, t));
         assert!(peer_rate_limited(Some(t), t + Duration::from_millis(900)));
         assert!(!peer_rate_limited(Some(t), t + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn drag_teleport_ignores_own_process_and_pip_windows() {
+        assert!(skip_drag_teleport_for_own_window(true, Some(9999), 1234));
+        assert!(skip_drag_teleport_for_own_window(false, Some(1234), 1234));
+        assert!(!skip_drag_teleport_for_own_window(false, Some(9999), 1234));
+        assert!(!skip_drag_teleport_for_own_window(false, None, 1234));
     }
 }

@@ -1,6 +1,24 @@
 WindowBridge changelog
 ======================
 
+1.7.0
+-----
+* Drag-to-return picture-in-picture (`PiP`) across Windows, Linux X11, and KDE Plasma Wayland:
+  - Dragging a teleported PiP window back across the monitor edge facing its home computer closes the PiP and restores the original window cleanly on its home screen.
+  - Added 4-direction 2D screen map home-edge resolution (`Left`, `Right`, `Top`, `Bottom`) so stacked and L-shaped desks resolve the exact return seam.
+  - Handled Windows 11 Aero Snap and XFCE `xfwm4` edge-tile snapping (`tile_on_move` / `snap_to_border`) during drag-to-edge and drag-to-return while restoring clean pre-drag un-tiled window coordinates.
+* Linux X11 drag-to-edge & lease safety hardening:
+  - Added bounded BFS client-window resolution (`_NET_CLIENT_LIST`, `WM_STATE`, `_NET_WM_PID`) under reparenting X11 window managers (`xfwm4`, KWin X11, Mutter, Marco, Openbox) and exact `client_xid` teleport targeting for multi-window apps.
+  - Added EWMH `_NET_MOVERESIZE_WINDOW` + `_NET_WM_STATE` un-tile pre-drag restoration, concurrent duplicate-XID teleport guards, safe journal rollback only after unpark succeeds, and graceful outbound X11 unpark on `SIGTERM`/`SIGINT`/shutdown.
+* Windows multiplexed PiP & hook fixes:
+  - Fixed `Registry::on_event` handling `UserEvent::Spawn` so multiplexed Windows PiP leases transition to `"lease"` state properly for return and debug commands.
+  - Updated `MoveSizeHook` to use `WINEVENT_SKIPOWNTHREAD` so in-process Windows PiP drag-to-return events are delivered reliably while ignoring own-process non-PiP windows.
+* Isolated 8-hour reliability soak harness (`tools/soak_8h.py`):
+  - Added `WB_INSTANCE` IPC/D-Bus isolation, `WB_IDENTITY_DIR` override, ephemeral UDP port allocation, periodic simulated LAN drop recovery checks, and strict `< 5%` post-warmup RSS/handle growth verification.
+* Native Linux distribution packages & hardened multi-arch CI:
+  - Added `.deb`, `.rpm`, and AUR `PKGBUILD` recipes with full SPDX/third-party notices and optional bundled LGPLv2.1 FFmpeg 9.1 support.
+  - Hardened `.github/workflows/{ci,release}.yml` with 40-char commit-SHA pinned actions, `cargo-deny` supply-chain & license enforcement, source-built LGPLv2.1 FFmpeg 9.1 (SHA-256 + `config.h` license guardrails), `tools/package_release.py --ci-local`, and `environment: release` draft gating.
+
 1.6.0
 -----
 * Public Open-Source Release (dual-licensed under MIT OR Apache-2.0).

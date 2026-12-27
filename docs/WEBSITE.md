@@ -8,9 +8,9 @@ Push any window across your monitors — Windows to Linux, Windows to Windows, L
 onto a Raspberry Pi screen — as an interactive, pixel-exact picture-in-picture window, with built-in
 two-way mouse, keyboard, and clipboard sharing.
 
-- **Download for Windows 10/11 (x64):** `WindowBridge-Setup-1.6.0-x64.exe`
-- **Download for Linux (x86_64):** `WindowBridge-1.6.0-x86_64.run`
-- **Download for Raspberry Pi / ARM64:** `WindowBridge-1.6.0-aarch64.run`
+- **Download for Windows 10/11 (x64):** `WindowBridge-Setup-1.7.0-x64.exe`
+- **Download for Linux (x86_64):** `WindowBridge-1.7.0-x86_64.run` (plus `.deb`, `.rpm`, and AUR recipes)
+- **Raspberry Pi / ARM64 (`aarch64`):** `WindowBridge-1.7.0-aarch64.run` *(CI-built; physical Raspberry Pi 4/5 hardware soak verification is on the `v1.x` roadmap).*
 
 ---
 

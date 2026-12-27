@@ -174,8 +174,10 @@ should enable Windows time sync.
 
 ## M5 — Input return path
 - [ ] InputRouter per `02` with S2 defaults, closed loop + cache, Key/Text model, KDE viewer capture.
-      Built and exercised end to end through the viewer's PiP-pixel debug command (`docs/evidence/M5/`); the real winit
-      capture on the KDE PiP (clicks, typing, IME) is still the manual check. M5 part C found and fixed one product bug
+      Code implemented (`crates/wb-core/src/input_router.rs`, `crates/wb-render/src/input.rs`,
+      `crates/wb-app/src/viewer.rs`) and exercised end to end through the viewer's PiP-pixel debug command
+      (`docs/evidence/M5/`); the real winit capture on the KDE PiP (clicks, typing, IME) remains a manual
+      human check. M5 part C found and fixed one product bug
       (injected clicks into focus-taking children stole the foreground and ended the lease, `02 §3`).
 - [ ] S3(b) (deferred from M1): with the user on linux-ai, measure whether a `SendInput` click on PC-Tim is forwarded, blocked or delivered locally; `MicroWarp` stays off on the KVM server until then (`02 §6`).
 - [ ] S2 gaps (deferred from M1, `02 §3`): diagnose Chrome wheel (16/16 vs 0/18) and the lost parked single click; measure
@@ -227,6 +229,12 @@ Acceptance:
 ## M6 — Edge drag trigger (Windows) + return by drag
 - [ ] Edge state machine (`01 §8`) + strip UI (`03 §6`); KWin script detects a PiP dragged to
       linux-ai's PC-Tim-facing edge → Return.
+      *Code status:* Drag-to-edge **sending** is implemented via `wb_core::map::detect_window_drag_seam` +
+      `window_peer_at_edge` (`crates/wb-core/src/map.rs`), Windows `MoveSizeHook` (`crates/wb-app/src/agent.rs::on_move_size`),
+      and Linux X11 `ConfigureNotify` (`crates/wb-app/src/kvm_x11.rs::drag_watcher_loop`). PiP **return by drag**
+      is implemented via `wb_core::map::detect_pip_drag_return` across Windows (`agent.rs`/`win_viewer.rs`),
+      Linux X11 (`kvm_x11.rs`/`linux_agent.rs`), and KDE Plasma Wayland (`wb-linux/src/js.rs`/`linux_agent.rs`).
+      Drop strip UI (`03 §6`) and human drag acceptance tests remain open.
 - [ ] Human click-through check of the Linux drop strip (deferred from S7): a click under the strip reaches the window below.
 
 Acceptance:
@@ -251,30 +259,46 @@ Acceptance:
 - [ ] Manual (user): a game and a browser at the same time; lag clearly lower than M5.
 
 ## M8 — Direction B: Linux-origin → PC-Tim PiP
-- [ ] KWin edge script (toward PC-Tim), capture per S5, Minimized parking (`01 §4`), input per S6 (un-minimise on hover + `fake_input`; fix portal + libei delivery, 0/20 in S6; teleport undoes KDE's post-drop quick-tile snap, `01 §8`), systemd unit
-      with `ExecStopPost` recovery, Windows PiP viewer.
+- [x] Linux-origin → Windows PiP sender/viewer stack (architecture revised per `docs/adr/0009-linux-window-sender.md` —
+      replaces the original KWin Wayland Minimized-parking + `fake_input` plan):
+      X11 origin (`crates/wb-app/src/linux_origin.rs`: `XComposite` capture, `AlphaGhost`/`EdgeSliver`/`Offscreen`
+      parking, durable `LeaseEntry::new_linux` journal + startup sweep/`recover`, `XShape`/`SendEvent`/`XTEST` input,
+      `FfmpegEncoder` + lossless tiles), Wayland `ScreenCast` portal sender (`crates/wb-app/src/wayland_origin.rs`,
+      view-only per ADR 0009), Windows `DX12`/`Win32` PiP viewer (`crates/wb-app/src/win_viewer.rs`), and
+      `windowbridge.service` systemd user unit (`crates/wb-ui/src/autostart.rs`; crash recovery runs via startup sweep
+      and `windowbridge recover` rather than `ExecStopPost`).
 
-Acceptance (also: the S6 mid-injection test — user moves back onto linux-ai while injecting — shows no KVM/Deskflow fight; per-app parking re-verified for Chromium/Electron/GTK/Qt): the M3–M6 equivalents for Linux-origin — journal + identity check, `kill -9` → systemd
-recovery centred, static 0 B, input log, human drag tests. If injection proves unusable (S6 was a partial pass): view-only + click-to-return,
-documented in README.
+Acceptance (open — human/live tests not yet run: S6 mid-injection KVM test, per-app Linux parking re-verification for
+Chromium/Electron/GTK/Qt, and M3–M6 equivalents for Linux-origin).
 
 ## M9 — Product layer
-- [ ] mDNS discovery, PIN pairing (SPAKE2), `peers.toml`, unpair.
-- [ ] Tray (`tray-icon`) + settings (egui): peers, edge↔peer mapping with KVM-config auto-suggest,
-      zone/dwell, HUD options, codec caps, reset learned profiles, blocklist, recall-all.
-- [ ] Autostart: Windows (Task Scheduler at logon → guardian); Linux (systemd user unit).
-- [ ] Installers: Windows MSI (WiX) or NSIS, code-signed; Linux AUR PKGBUILD (CachyOS) + .deb/.rpm
-      installing the `.desktop` file with `X-KDE-Wayland-Interfaces`. Flatpak only with the portal
-      fallback (its sandbox blocks KWin's restricted protocols).
-- [ ] Uninstall runs `recover --all` first, removes autostart and firewall rules.
+- [x] mDNS discovery (`crates/wb-app/src/desk/discovery.rs`, `_windowbridge._udp.local.`), PIN pairing SPAKE2
+      (`crates/wb-app/src/desk/pairing.rs`), `desk.toml` trust & layout store replacing `peers.toml`
+      (`crates/wb-app/src/desk/file.rs`), and unpair/`forget` (`crates/wb-app/src/desk/mod.rs`, `crates/wb-ui/src/app/setup.rs`).
+- [ ] Tray (`tray-icon` on Windows, `StatusNotifierItem` on Linux in `crates/wb-ui/src/tray.rs`) + settings (`egui` in
+      `crates/wb-ui/src/app/`): peers, 2D screen map, dead corners & edge crossing delay, custom hotkeys, audio controls,
+      and recall-all ("Bring all windows back") are implemented; KVM-config auto-suggest, HUD options, codec caps UI,
+      reset learned profiles, and app blocklist are not yet in settings.
+- [x] Autostart: Windows HKCU `Run` registry value (`crates/wb-ui/src/autostart.rs`, `crates/wb-setup/src/install.rs`;
+      replaces Task Scheduler); Linux `systemd --user` unit (`windowbridge.service`) + XDG autostart desktop entry
+      (`crates/wb-ui/src/autostart.rs`).
+- [ ] Installers: custom Rust Windows setup `.exe` (`crates/wb-setup`, optional signing helper `tools/sign_release.py`,
+      currently unsigned), self-contained Linux `.run` + `.tar.gz` (`packaging/linux/run-header.sh`, `install.sh`,
+      `tools/package_release.py`), and native Linux package recipes (`packaging/linux/deb/`, `packaging/linux/rpm/`,
+      `packaging/linux/aur/PKGBUILD`) exist; Windows code-signing, `X-KDE-Wayland-Interfaces` desktop entry, and
+      building/testing the native packages on Linux remain open.
+- [x] Uninstall runs cleanup (`windowbridge-ui --do uninstall-cleanup`: stops engine, runs `recover --all` on Windows,
+      removes autostart) and removes firewall rules on Windows (`crates/wb-setup/src/install.rs`,
+      `crates/wb-ui/src/headless.rs`, `packaging/linux/uninstall.sh`; note: Linux cleanup stops the engine cleanly
+      rather than invoking `recover --all`).
 
-Acceptance: fresh install on a clean Windows VM/user and a fresh linux-ai user → pair by PIN →
+Acceptance (open — manual test): fresh install on a clean Windows VM/user and a fresh Linux user → pair by PIN →
 teleport works; uninstall leaves no services, tasks or rules.
 
 ## M10 — Benchmarks, docs, release candidate
-- [ ] `docs/BENCHMARKS.md` (all M2–M8 metrics, method, hardware), README (build, install,
-      troubleshooting, KVM compatibility table), PRIVACY.md, third-party notices (`cargo-about`), CHANGELOG.
-      Third-party notices must include the OFL-1.1 and Ubuntu Font Licence texts for egui's bundled fonts.
+- [x] `docs/BENCHMARKS.md`, `README.md` (build, install, comparison table, shortcuts), `packaging/PRIVACY.txt`,
+      third-party notices (`tools/third_party_notices.py`, replacing `cargo-about`; includes verbatim OFL-1.1 and
+      Ubuntu Font Licence texts from `epaint_default_fonts`), `packaging/CHANGELOG.txt`.
 - [ ] 8-hour soak: 3 leases (static, caret, animate) + simulated drops every 15 min; handle/memory
-      growth < 5 %; 0 lost windows.
-- [ ] `PRODUCT_ROADMAP.md` from `07`.
+      growth < 5 %; 0 lost windows (harness script `tools/soak_8h.py` written; not yet executed).
+- [x] Public `ROADMAP.md` (superseding `PRODUCT_ROADMAP.md`, alongside `docs/plans/ROADMAP-universal.md` and `07`).

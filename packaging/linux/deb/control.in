@@ -1,0 +1,18 @@
+Package: windowbridge
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @INSTALLED_SIZE@
+Maintainer: Timothy Bunce <AlluringCoffee@users.noreply.github.com>
+Homepage: https://github.com/AlluringCoffee/WindowBridge
+Depends: libc6, libgcc-s1, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0, libwayland-client0, libasound2t64 | libasound2
+Recommends: libva2, libdrm2, pipewire-pulse | pulseaudio, wl-clipboard
+Suggests: gstreamer1.0-plugins-base, gstreamer1.0-pipewire, ffmpeg
+Description: Multi-PC window teleportation, software KVM, clipboard & LAN audio
+ WindowBridge sends individual application windows between Windows and Linux
+ computers over a local network as live, interactive picture-in-picture
+ windows — lossless LZ4 delta tiles when still (0 B/s idle) and low-latency
+ hardware video while moving — alongside a 2D multi-PC software KVM, rich
+ text/PNG clipboard sync, and encrypted bidirectional LAN audio over mTLS 1.3
+ QUIC. Zero cloud, zero accounts, zero telemetry.

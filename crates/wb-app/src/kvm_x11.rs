@@ -2387,6 +2387,200 @@ pub fn start_drag_watcher(rt: tokio::runtime::Handle) {
         .spawn(move || drag_watcher_loop(rt));
 }
 
+/// Per-window X11 drag tracker so an unrelated window's `ConfigureNotify` mid-drag cannot
+/// clobber the dragged window's pre-drag `old_rect` or hijack drag completion.
+struct DragTracker {
+    resting: std::collections::HashMap<u32, [i32; 4]>,
+    pending: std::collections::HashMap<u32, ([i32; 4], [i32; 4], std::time::Instant)>,
+}
+
+impl DragTracker {
+    const SETTLE: Duration = Duration::from_millis(60);
+
+    fn new() -> Self {
+        Self {
+            resting: std::collections::HashMap::new(),
+            pending: std::collections::HashMap::new(),
+        }
+    }
+
+    fn timeout_ms(&self, now: std::time::Instant) -> i32 {
+        let Some(min_left) = self
+            .pending
+            .values()
+            .map(|(_, _, t)| Self::SETTLE.saturating_sub(now.saturating_duration_since(*t)))
+            .min()
+        else {
+            return -1;
+        };
+        (min_left.as_millis() as i32).max(1)
+    }
+
+    fn on_configure(&mut self, xid: u32, cur: [i32; 4], now: std::time::Instant) {
+        let old = self.resting.get(&xid).copied().unwrap_or(cur);
+        if cur != old {
+            if let Some(entry) = self.pending.get_mut(&xid) {
+                entry.1 = cur;
+                entry.2 = now;
+            } else {
+                if self.pending.len() >= 32
+                    && let Some(&oldest) = self
+                        .pending
+                        .iter()
+                        .min_by_key(|(_, (_, _, t))| *t)
+                        .map(|(k, _)| k)
+                {
+                    self.pending.remove(&oldest);
+                }
+                self.pending.insert(xid, (old, cur, now));
+            }
+        }
+        if self.resting.len() > 512 {
+            let keep: Vec<(u32, [i32; 4])> = self
+                .pending
+                .iter()
+                .map(|(&k, &(_, new_r, _))| (k, new_r))
+                .collect();
+            self.resting.clear();
+            for (k, r) in keep {
+                self.resting.insert(k, r);
+            }
+        }
+        self.resting.insert(xid, cur);
+    }
+
+    fn on_destroy(&mut self, xid: u32) {
+        self.resting.remove(&xid);
+        self.pending.remove(&xid);
+    }
+
+    fn has_due(&self, now: std::time::Instant) -> bool {
+        self.pending
+            .values()
+            .any(|(_, _, t)| now.saturating_duration_since(*t) >= Self::SETTLE)
+    }
+
+    fn hold_all(&mut self, now: std::time::Instant) {
+        for entry in self.pending.values_mut() {
+            entry.2 = now;
+        }
+    }
+
+    fn take_settled(&mut self, now: std::time::Instant) -> Vec<(u32, [i32; 4], [i32; 4])> {
+        let ready: Vec<u32> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, _, t))| now.saturating_duration_since(*t) >= Self::SETTLE)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut out = Vec::with_capacity(ready.len());
+        for k in ready {
+            if let Some((old_r, new_r, _)) = self.pending.remove(&k) {
+                out.push((k, old_r, new_r));
+            }
+        }
+        out
+    }
+
+    fn set_resting(&mut self, xid: u32, rect: [i32; 4]) {
+        self.resting.insert(xid, rect);
+        self.pending.remove(&xid);
+    }
+}
+
+/// EWMH `_NET_MOVERESIZE_WINDOW` flags to move a window's outer frame top-left `(x, y)` (and
+/// optionally restore `(w, h)` when an OS edge-tile changed its size).
+fn net_moveresize_xy_flags() -> u32 {
+    1 | (0x03 << 8) | (2 << 12)
+}
+
+fn net_moveresize_xywh_flags() -> u32 {
+    1 | (0x0f << 8) | (2 << 12)
+}
+
+/// Move a dragged X11 window back to its pre-drag outer-frame `[x, y, w, h]` before snapshotting
+/// and parking, so returning the lease puts it back cleanly on-screen instead of half off-edge or
+/// half-tiled by `xfwm4`'s `tile_on_move`.
+fn restore_pre_drag_position(
+    conn: &RustConnection,
+    root: xproto::Window,
+    frame_xid: u32,
+    client_xid: u32,
+    old_rect: [i32; 4],
+    new_rect: [i32; 4],
+) {
+    let size_changed =
+        (new_rect[2] - old_rect[2]).abs() > 8 || (new_rect[3] - old_rect[3]).abs() > 8;
+    if size_changed
+        && let (Ok(st_atom), Ok(mv_atom), Ok(mh_atom)) = (
+            intern(conn, "_NET_WM_STATE"),
+            intern(conn, "_NET_WM_STATE_MAXIMIZED_VERT"),
+            intern(conn, "_NET_WM_STATE_MAXIMIZED_HORZ"),
+        )
+    {
+        // _NET_WM_STATE_REMOVE = 0
+        let _ =
+            send_root_client_message(conn, root, client_xid, st_atom, [0, mv_atom, mh_atom, 2, 0]);
+    }
+    let flags = if size_changed && old_rect[2] > 0 && old_rect[3] > 0 {
+        net_moveresize_xywh_flags()
+    } else {
+        net_moveresize_xy_flags()
+    };
+    let sent_ewmh = intern(conn, "_NET_MOVERESIZE_WINDOW")
+        .ok()
+        .is_some_and(|mr_atom| {
+            send_root_client_message(
+                conn,
+                root,
+                client_xid,
+                mr_atom,
+                [
+                    flags,
+                    old_rect[0] as u32,
+                    old_rect[1] as u32,
+                    if size_changed {
+                        old_rect[2].max(0) as u32
+                    } else {
+                        0
+                    },
+                    if size_changed {
+                        old_rect[3].max(0) as u32
+                    } else {
+                        0
+                    },
+                ],
+            )
+            .is_ok()
+        });
+    if frame_xid == client_xid || !sent_ewmh {
+        let mut aux = xproto::ConfigureWindowAux::new()
+            .x(old_rect[0])
+            .y(old_rect[1]);
+        if size_changed && old_rect[2] > 0 && old_rect[3] > 0 {
+            aux = aux.width(old_rect[2] as u32).height(old_rect[3] as u32);
+        }
+        let _ = conn.configure_window(client_xid, &aux);
+    }
+    let _ = conn.flush();
+    // Give a reparenting WM a brief window (up to 40 ms) to process the ClientMessage so
+    // `find_x11_window` snapshots the restored on-screen coordinates.
+    let deadline = std::time::Instant::now() + Duration::from_millis(40);
+    loop {
+        if let Ok(c) = conn.get_geometry(frame_xid)
+            && let Ok(g) = c.reply()
+            && (i32::from(g.x) - old_rect[0]).abs() <= 4
+            && (i32::from(g.y) - old_rect[1]).abs() <= 4
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
 fn drag_watcher_loop(rt: tokio::runtime::Handle) {
     use std::os::fd::AsRawFd;
     use x11rb::connection::Connection as _;
@@ -2396,13 +2590,15 @@ fn drag_watcher_loop(rt: tokio::runtime::Handle) {
         return;
     };
     let root = conn.setup().roots[screen_num].root;
-    let scr = &conn.setup().roots[screen_num];
-    let desktop = [
-        0,
-        0,
-        i32::from(scr.width_in_pixels),
-        i32::from(scr.height_in_pixels),
-    ];
+    let fallback_desktop = {
+        let scr = &conn.setup().roots[screen_num];
+        [
+            0,
+            0,
+            i32::from(scr.width_in_pixels),
+            i32::from(scr.height_in_pixels),
+        ]
+    };
     let _ = conn.change_window_attributes(
         root,
         &xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
@@ -2410,20 +2606,34 @@ fn drag_watcher_loop(rt: tokio::runtime::Handle) {
     let _ = conn.flush();
     let xfd = conn.stream().as_raw_fd();
     let my_pid = std::process::id();
-    let net_wm_pid = conn
-        .intern_atom(false, b"_NET_WM_PID")
-        .ok()
-        .and_then(|c| c.reply().ok())
-        .map(|r| r.atom);
-    let mut resting: std::collections::HashMap<u32, [i32; 4]> = std::collections::HashMap::new();
-    let mut active_drag: Option<(u32, [i32; 4], [i32; 4], std::time::Instant)> = None;
+    let net_wm_pid = intern(&conn, "_NET_WM_PID").ok();
+    let net_client_list = intern(&conn, "_NET_CLIENT_LIST").ok();
+    let wm_state = intern(&conn, "WM_STATE").ok();
+    let mut tracker = DragTracker::new();
+    // Seed existing top-level root children so pre-existing windows work even on single-event
+    // wireframe drags (e.g. xfwm4 "Hide content of windows when moving").
+    if let Ok(c) = conn.query_tree(root)
+        && let Ok(tree) = c.reply()
+    {
+        for child in tree.children {
+            if let Ok(gc) = conn.get_geometry(child)
+                && let Ok(g) = gc.reply()
+            {
+                tracker.set_resting(
+                    child,
+                    [
+                        i32::from(g.x),
+                        i32::from(g.y),
+                        i32::from(g.width),
+                        i32::from(g.height),
+                    ],
+                );
+            }
+        }
+    }
 
     loop {
-        let timeout_ms = if let Some((_, _, _, t)) = active_drag {
-            60i32.saturating_sub(t.elapsed().as_millis() as i32).max(1)
-        } else {
-            -1
-        };
+        let timeout_ms = tracker.timeout_ms(std::time::Instant::now());
         poll_fds(xfd, None, timeout_ms);
         while let Ok(Some(ev)) = conn.poll_for_event() {
             match ev {
@@ -2434,49 +2644,97 @@ fn drag_watcher_loop(rt: tokio::runtime::Handle) {
                         i32::from(c.width),
                         i32::from(c.height),
                     ];
-                    let old = resting.get(&c.window).copied().unwrap_or(cur);
-                    if cur != old {
-                        if let Some((ax, aold, _, _)) = active_drag
-                            && ax == c.window
-                        {
-                            active_drag = Some((c.window, aold, cur, std::time::Instant::now()));
-                        } else {
-                            active_drag = Some((c.window, old, cur, std::time::Instant::now()));
-                        }
-                    }
-                    if resting.len() > 512 {
-                        resting.clear();
-                    }
-                    resting.insert(c.window, cur);
+                    tracker.on_configure(c.window, cur, std::time::Instant::now());
                 }
                 Event::DestroyNotify(d) => {
-                    resting.remove(&d.window);
-                    if active_drag.is_some_and(|(ax, _, _, _)| ax == d.window) {
-                        active_drag = None;
-                    }
+                    tracker.on_destroy(d.window);
                 }
                 _ => {}
             }
         }
-        if let Some((xid, old_rect, new_rect, t)) = active_drag
-            && t.elapsed() >= std::time::Duration::from_millis(60)
-        {
-            let qp = conn.query_pointer(root).ok().and_then(|c| c.reply().ok());
-            let btn_down = qp.as_ref().is_some_and(|q| (q.mask.bits() & 0x100) != 0);
-            if btn_down {
-                active_drag = Some((xid, old_rect, new_rect, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        if !tracker.has_due(now) {
+            continue;
+        }
+        let qp = conn.query_pointer(root).ok().and_then(|c| c.reply().ok());
+        let btn_down = qp.as_ref().is_some_and(|q| (q.mask.bits() & 0x100) != 0);
+        if btn_down {
+            tracker.hold_all(now);
+            continue;
+        }
+        let settled = tracker.take_settled(now);
+        if settled.is_empty() {
+            continue;
+        }
+        let cursor = qp.map(|q| (i32::from(q.root_x), i32::from(q.root_y)));
+        let desktop = conn
+            .get_geometry(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|g| [0, 0, i32::from(g.width), i32::from(g.height)])
+            .unwrap_or(fallback_desktop);
+        // Under reparenting X11 WMs (xfwm4, KWin X11, Mutter, Marco, Openbox), `xid` is the
+        // WM decoration frame (direct child of root) which lacks `_NET_WM_PID`. Resolve the
+        // real client window in its subtree using `_NET_CLIENT_LIST` (+ our live PiP XIDs),
+        // falling back to `WM_STATE`/`_NET_WM_PID` only on non-EWMH WMs.
+        let clients = net_client_list
+            .and_then(|a| {
+                conn.get_property(false, root, a, xproto::AtomEnum::WINDOW, 0, 1024)
+                    .ok()
+            })
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value32().map_or_else(Vec::new, Iterator::collect))
+            .unwrap_or_default();
+        let pip_xids = crate::linux_agent::live_pip_xids();
+
+        for (xid, old_rect, new_rect) in settled {
+            let Some(client_xid) = crate::common::resolve_x11_client_window(
+                xid,
+                &clients,
+                &pip_xids,
+                |w| {
+                    conn.query_tree(w)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| r.children)
+                        .unwrap_or_default()
+                },
+                |w| {
+                    if let Some(a) = wm_state
+                        && conn
+                            .get_property(false, w, a, xproto::AtomEnum::ANY, 0, 2)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|r| !r.value.is_empty())
+                    {
+                        return true;
+                    }
+                    net_wm_pid
+                        .and_then(|a| read_u32_prop(&conn, w, a))
+                        .is_some_and(|p| p != 0)
+                },
+            ) else {
+                continue;
+            };
+            let wpid = net_wm_pid
+                .and_then(|a| read_u32_prop(&conn, client_xid, a))
+                .unwrap_or(0);
+            // If the dragged window is one of our own PiP windows, dragging it back across the
+            // edge facing its home PC returns the window instead of teleporting it.
+            if let Some((lease_id, home_edge)) = crate::linux_agent::pip_return_info(client_xid) {
+                if wb_core::map::detect_pip_drag_return(
+                    desktop, old_rect, new_rect, cursor, home_edge, false,
+                ) {
+                    info!(
+                        xid = format_args!("0x{client_xid:x}"),
+                        lease_id = format_args!("{lease_id:016x}"),
+                        edge = ?home_edge,
+                        "PiP dragged back across home edge (X11): returning window"
+                    );
+                    crate::linux_agent::return_lease_by_id(lease_id);
+                }
                 continue;
             }
-            active_drag = None;
-            let cursor = qp.map(|q| (i32::from(q.root_x), i32::from(q.root_y)));
-            let wpid = net_wm_pid
-                .and_then(|a| {
-                    conn.get_property(false, xid, a, xproto::AtomEnum::CARDINAL, 0, 1)
-                        .ok()
-                })
-                .and_then(|c| c.reply().ok())
-                .and_then(|r| r.value32().and_then(|mut it| it.next()))
-                .unwrap_or(0);
             if wpid == 0 || wpid == my_pid {
                 continue;
             }
@@ -2497,18 +2755,11 @@ fn drag_watcher_loop(rt: tokio::runtime::Handle) {
                     && let Some(m) = df.member(&target.device_id)
                 {
                     let peer_name = m.name.clone();
-                    let _ = conn.configure_window(
-                        xid,
-                        &xproto::ConfigureWindowAux::new()
-                            .x(old_rect[0])
-                            .y(old_rect[1]),
-                    );
-                    let _ = conn.flush();
-                    resting.insert(xid, old_rect);
+                    restore_pre_drag_position(&conn, root, xid, client_xid, old_rect, new_rect);
+                    tracker.set_resting(xid, old_rect);
                     rt.spawn(async move {
-                        let _ = crate::linux_origin::start_teleport(
-                            None,
-                            Some(wpid),
+                        let _ = crate::linux_origin::start_teleport_xid(
+                            client_xid,
                             wb_core::journal::ParkStrategy::AlphaGhost,
                             Some(peer_name),
                         )
@@ -2667,6 +2918,89 @@ mod tests {
         assert_eq!(
             clipboard_target_chain(10, 11, 12, 31, 13),
             [10, 11, 12, 31, 13]
+        );
+    }
+
+    #[test]
+    fn drag_tracker_preserves_old_rect_when_another_window_configures_mid_drag() {
+        let mut tr = DragTracker::new();
+        let t0 = std::time::Instant::now();
+        // Initial resting positions of dragged window A (0x10) and unrelated window B (0x20).
+        tr.on_configure(0x10, [1000, 200, 800, 600], t0);
+        tr.on_configure(0x20, [50, 50, 300, 200], t0);
+        assert_eq!(tr.timeout_ms(t0), -1);
+
+        // User starts dragging A toward the right edge.
+        let t1 = t0 + Duration::from_millis(10);
+        tr.on_configure(0x10, [2000, 200, 800, 600], t1);
+
+        // Unrelated window B resizes/moves mid-drag.
+        let t2 = t0 + Duration::from_millis(20);
+        tr.on_configure(0x20, [60, 50, 300, 200], t2);
+
+        // User finishes dragging A across the right edge.
+        let t3 = t0 + Duration::from_millis(30);
+        tr.on_configure(0x10, [2800, 200, 800, 600], t3);
+
+        // Hold while mouse button is down, then release after settle interval.
+        let t4 = t0 + Duration::from_millis(100);
+        assert!(tr.has_due(t4));
+        tr.hold_all(t4);
+        assert!(!tr.has_due(t4 + Duration::from_millis(30)));
+
+        let settled = tr.take_settled(t4 + Duration::from_millis(70));
+        let drag_a = settled
+            .iter()
+            .find(|(xid, _, _)| *xid == 0x10)
+            .expect("dragged window A must still be present");
+        assert_eq!(
+            drag_a.1,
+            [1000, 200, 800, 600],
+            "unrelated ConfigureNotify must not clobber A's pre-drag old_rect"
+        );
+        assert_eq!(drag_a.2, [2800, 200, 800, 600]);
+    }
+
+    #[test]
+    fn drag_tracker_handles_seeded_wireframe_drag_destroy_and_eviction() {
+        let mut tr = DragTracker::new();
+        let t0 = std::time::Instant::now();
+        // Pre-seeded existing window dragged in a single ConfigureNotify (wireframe move).
+        tr.set_resting(0x10, [1000, 200, 800, 600]);
+        tr.on_configure(0x10, [2800, 200, 800, 600], t0);
+        // Destroyed window is dropped from pending/resting.
+        tr.set_resting(0x20, [100, 100, 400, 300]);
+        tr.on_configure(0x20, [2900, 100, 400, 300], t0);
+        tr.on_destroy(0x20);
+        // Trigger resting eviction (> 512 entries) while 0x10 is pending.
+        for i in 0x100u32..0x320u32 {
+            tr.on_configure(i, [10, 10, 100, 100], t0);
+        }
+        let settled = tr.take_settled(t0 + Duration::from_millis(70));
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            settled[0],
+            (0x10, [1000, 200, 800, 600], [2800, 200, 800, 600])
+        );
+    }
+
+    #[test]
+    fn net_moveresize_xy_flags_uses_northwest_gravity_and_xy_only() {
+        let flags = net_moveresize_xy_flags();
+        assert_eq!(
+            flags & 0xFF,
+            1,
+            "must use NorthWestGravity for outer-frame x/y"
+        );
+        assert_eq!(
+            (flags >> 8) & 0x0F,
+            0x03,
+            "must set only X and Y present bits"
+        );
+        assert_eq!(
+            (flags >> 12) & 0x0F,
+            2,
+            "source indication must be pager/tool (2)"
         );
     }
 }

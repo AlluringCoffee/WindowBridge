@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WINEVENT_SKIPOWNTHREAD, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 fn from_hwnd(h: HWND) -> u64 {
@@ -280,6 +280,13 @@ unsafe extern "system" fn movesize_proc(
     }
 }
 
+/// WinEvent flags for [`MoveSizeHook`]: skip only the hook thread's own hidden window while
+/// still delivering move/size events from our embedded `"wb-win-viewer"` PiP thread so dragging
+/// a Windows PiP back across its home edge can be detected.
+fn move_size_hook_flags() -> u32 {
+    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD
+}
+
 /// Out-of-context `EVENT_SYSTEM_MOVESIZESTART` / `EVENT_SYSTEM_MOVESIZEEND` hook (0 idle wakeups).
 pub struct MoveSizeHook(HWINEVENTHOOK);
 
@@ -295,7 +302,7 @@ impl MoveSizeHook {
                 Some(movesize_proc),
                 0,
                 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                move_size_hook_flags(),
             )
         };
         if h.0.is_null() {
@@ -353,6 +360,31 @@ pub fn move_window_xy(hwnd: u64, x: i32, y: i32) {
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Restore a dragged window to its pre-drag `[x, y, w, h]`, undoing any half-screen Aero Snap
+/// size change if current dimensions differ from `rect[2..4]` by more than 8 px.
+pub fn restore_window_rect(hwnd: u64, rect: [i32; 4]) {
+    let cur = window_frame_rect(hwnd);
+    let size_changed =
+        cur.is_some_and(|c| (c[2] - rect[2]).abs() > 8 || (c[3] - rect[3]).abs() > 8);
+    let flags = if size_changed && rect[2] > 0 && rect[3] > 0 {
+        SWP_NOZORDER | SWP_NOACTIVATE
+    } else {
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    };
+    // SAFETY: plain SetWindowPos without activation or Z-order change.
+    unsafe {
+        let _ = SetWindowPos(
+            to_hwnd(hwnd),
+            None,
+            rect[0],
+            rect[1],
+            rect[2].max(0),
+            rect[3].max(0),
+            flags,
         );
     }
 }
@@ -604,6 +636,17 @@ mod tests {
             Some(Side::Right)
         );
         assert_eq!(side_of_hotkey_id(1), None);
+    }
+
+    #[test]
+    fn move_size_hook_receives_in_process_pip_thread_events() {
+        let flags = move_size_hook_flags();
+        assert_ne!(flags & WINEVENT_SKIPOWNTHREAD, 0);
+        assert_eq!(
+            flags & WINEVENT_SKIPOWNPROCESS,
+            0,
+            "WINEVENT_SKIPOWNPROCESS would drop move/size events from our own PiP viewer thread"
+        );
     }
 
     #[test]

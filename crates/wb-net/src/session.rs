@@ -762,6 +762,9 @@ mod tests {
         let addr = l.local_addr().unwrap();
         const N: usize = 32 * 1024 * 1024;
         let pattern = |i: usize| ((i * 31 + (i >> 8)) & 0xff) as u8;
+        // Allocate the 32 MiB test payload before opening the QUIC connection so an unoptimized
+        // debug loop does not starve the single-threaded Tokio runtime past the 1.5 s idle timer.
+        let buf: Vec<u8> = (0..N).map(pattern).collect();
         let server = tokio::spawn(async move {
             let s = l.accept().await.unwrap();
             let mut rx = s.accept_frames().await.unwrap();
@@ -775,7 +778,6 @@ mod tests {
         let mut c = connect(addr, &r.b, pin(&r.a)).await.unwrap();
         c.control_send.write_all(b"hi").await.unwrap();
         let mut tx = c.open_frames().await.unwrap();
-        let buf: Vec<u8> = (0..N).map(pattern).collect();
         tx.write_all(&buf).await.unwrap();
         tx.finish().unwrap();
         let mut ok = [0u8; 2];
