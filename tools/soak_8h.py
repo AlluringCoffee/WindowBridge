@@ -121,8 +121,13 @@ if IS_WIN:
     user32.GetLayeredWindowAttributes.restype = wintypes.BOOL
 
 
-def sample_proc_metrics(pid: int) -> tuple[int, int] | None:
-    """Return `(rss_bytes, handle_or_fd_count)` for `pid`, or `None` if exited."""
+def sample_proc_metrics(pid: int) -> tuple[int, int, int] | None:
+    """Return `(rss_bytes, private_bytes, handle_or_fd_count)` for `pid`, or `None` if exited.
+
+    On Windows, `WorkingSetSize` (`rss_bytes`) includes OS-managed shared DLL pages that the
+    Memory Manager trims/untrims under concurrent load, while `PagefileUsage` (`private_bytes`)
+    tracks private committed memory. On Linux, `RssAnon` is used for `private_bytes` when present.
+    """
     if IS_WIN:
         h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
         if not h:
@@ -135,7 +140,7 @@ def sample_proc_metrics(pid: int) -> tuple[int, int] | None:
             handles = wintypes.DWORD(0)
             if not kernel32.GetProcessHandleCount(h, ctypes.byref(handles)):
                 return None
-            return int(pmc.WorkingSetSize), int(handles.value)
+            return int(pmc.WorkingSetSize), int(pmc.PagefileUsage), int(handles.value)
         finally:
             kernel32.CloseHandle(h)
     else:
@@ -144,15 +149,21 @@ def sample_proc_metrics(pid: int) -> tuple[int, int] | None:
         if not status_p.is_file():
             return None
         rss_bytes = 0
+        priv_bytes = 0
         try:
             for line in status_p.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("VmRSS:"):
                     parts = line.split()
                     if len(parts) >= 2:
                         rss_bytes = int(parts[1]) * 1024
-                    break
+                elif line.startswith("RssAnon:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        priv_bytes = int(parts[1]) * 1024
+            if priv_bytes == 0:
+                priv_bytes = rss_bytes
             fds = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
-            return rss_bytes, fds
+            return rss_bytes, priv_bytes, fds
         except OSError:
             return None
 
@@ -588,13 +599,14 @@ class SoakHarness:
         m = sample_proc_metrics(self.agent.pid)
         if m is None:
             return None
-        rss_bytes, handles = m
+        rss_bytes, private_bytes, handles = m
         st = self.status() or {}
         row = {
             "at_utc": datetime.now(timezone.utc).isoformat(),
             "elapsed_s": round(elapsed_s, 1),
             "agent_pid": self.agent.pid,
             "agent_rss_bytes": rss_bytes,
+            "agent_private_bytes": private_bytes,
             "agent_handles": handles,
             "active_leases": len(st.get("leases") or []),
             "journal_files": len(self.journal_files()),
@@ -702,6 +714,7 @@ class SoakHarness:
                     if row:
                         self.log(
                             f"Sample t={row['elapsed_s']:.0f}s: "
+                            f"priv={row['agent_private_bytes'] / (1024 * 1024):.2f} MiB, "
                             f"rss={row['agent_rss_bytes'] / (1024 * 1024):.2f} MiB, "
                             f"handles={row['agent_handles']}, leases={row['active_leases']}"
                         )
@@ -730,18 +743,24 @@ class SoakHarness:
         if post_warmup:
             base_rss = float(post_warmup[0]["agent_rss_bytes"])
             end_rss = float(post_warmup[-1]["agent_rss_bytes"])
+            base_priv = float(post_warmup[0].get("agent_private_bytes", 0))
+            end_priv = float(post_warmup[-1].get("agent_private_bytes", 0))
             base_h = float(post_warmup[0]["agent_handles"])
             end_h = float(post_warmup[-1]["agent_handles"])
             rss_growth = growth_pct(base_rss, end_rss)
+            priv_growth = growth_pct(base_priv, end_priv) if base_priv > 0 else rss_growth
+            mem_gate_metric = "private_bytes" if base_priv > 0 else "rss_bytes"
+            mem_gate_growth = priv_growth if base_priv > 0 else rss_growth
             handle_growth = growth_pct(base_h, end_h)
         else:
-            base_rss = end_rss = base_h = end_h = 0.0
-            rss_growth = handle_growth = 0.0
+            base_rss = end_rss = base_priv = end_priv = base_h = end_h = 0.0
+            rss_growth = priv_growth = mem_gate_growth = handle_growth = 0.0
+            mem_gate_metric = "private_bytes"
 
         passed = (
             fatal_error is None
             and len(post_warmup) >= 2
-            and rss_growth < self.args.max_growth_pct
+            and mem_gate_growth < self.args.max_growth_pct
             and handle_growth < self.args.max_growth_pct
             and self.lost_windows == 0
             and self.failed_drops == 0
@@ -760,6 +779,10 @@ class SoakHarness:
             "leftover_journals": leftover_journals,
             "samples_total": len(self.samples),
             "samples_post_warmup": len(post_warmup),
+            "memory_gate_metric": mem_gate_metric,
+            "baseline_private_bytes": int(base_priv),
+            "final_private_bytes": int(end_priv),
+            "private_growth_pct": round(priv_growth, 3),
             "baseline_rss_bytes": int(base_rss),
             "final_rss_bytes": int(end_rss),
             "rss_growth_pct": round(rss_growth, 3),
