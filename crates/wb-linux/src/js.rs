@@ -249,7 +249,10 @@ pub fn key_sequence(mods: &str, arrow: &str) -> Result<String, String> {
 }
 
 /// The persistent shortcuts script: registers every shortcut once; the callback reports
-/// `hotkey` with the pressed arrow and the active window (string arguments only).
+/// `hotkey` with the pressed arrow and the active window (string arguments only). Also watches
+/// interactive drags of WindowBridge's own PiP windows (`io.windowbridge.pip.lease_*` only;
+/// unrelated windows are never inspected or reported) and reports `pip_drag` on drag finish so
+/// dragging a PiP back across the edge facing its home PC returns the window.
 pub fn shortcuts_script(shortcuts: &[Shortcut]) -> String {
     let mut s = String::from(
         "function WB_HK(key, action) {
@@ -270,6 +273,62 @@ pub fn shortcuts_script(shortcuts: &[Shortcut]) -> String {
             js_lit(&sc.action),
         ));
     }
+    s.push_str(
+        "function WB_PIP_APP(w) {
+           if (!w) return \"\";
+           var d = String(w.desktopFileName || \"\");
+           if (d.toLowerCase().indexOf(\"io.windowbridge.pip.lease_\") === 0) return d;
+           var c = String(w.resourceClass || \"\");
+           if (c.toLowerCase().indexOf(\"io.windowbridge.pip.lease_\") === 0) return c;
+           return \"\";
+         }
+         function WB_DESKTOP_BOUNDS() {
+           var sc = workspace.screens;
+           if (!sc || sc.length === 0) return [0, 0, 1920, 1080];
+           var minX = sc[0].geometry.x, minY = sc[0].geometry.y;
+           var maxX = minX + sc[0].geometry.width, maxY = minY + sc[0].geometry.height;
+           for (var i = 1; i < sc.length; i++) {
+             var g = sc[i].geometry;
+             if (g.x < minX) minX = g.x;
+             if (g.y < minY) minY = g.y;
+             if (g.x + g.width > maxX) maxX = g.x + g.width;
+             if (g.y + g.height > maxY) maxY = g.y + g.height;
+           }
+           return [Math.round(minX), Math.round(minY), Math.round(maxX - minX), Math.round(maxY - minY)];
+         }
+         var WB_PIP_HOOKED = {}, WB_PIP_DRAG = {};
+         function WB_UNHOOK_PIP(w) {
+           if (!w || !w.internalId) return;
+           var id = w.internalId.toString();
+           delete WB_PIP_HOOKED[id];
+           delete WB_PIP_DRAG[id];
+         }
+         function WB_HOOK_PIP(w) {
+           var app = WB_PIP_APP(w);
+           if (!app || !w.internalId) return;
+           var id = w.internalId.toString();
+           if (WB_PIP_HOOKED[id]) return;
+           WB_PIP_HOOKED[id] = true;
+           if (w.interactiveMoveResizeStarted) w.interactiveMoveResizeStarted.connect(function () {
+             var g = w.frameGeometry;
+             WB_PIP_DRAG[id] = [Math.round(g.x), Math.round(g.y), Math.round(g.width), Math.round(g.height)];
+           });
+           if (w.interactiveMoveResizeFinished) w.interactiveMoveResizeFinished.connect(function () {
+             var old = WB_PIP_DRAG[id];
+             delete WB_PIP_DRAG[id];
+             if (!old) return;
+             var g = w.frameGeometry, cur = [Math.round(g.x), Math.round(g.y), Math.round(g.width), Math.round(g.height)];
+             var c = workspace.cursorPos;
+             var cursor = c ? [Math.round(c.x), Math.round(c.y)] : null;
+             callDBus(\"io.windowbridge.Agent\", \"/io/windowbridge/Agent\", \"io.windowbridge.Agent\", \"Report\", \"pip_drag\", JSON.stringify({ appId: app, old: old, cur: cur, cursor: cursor, desktop: WB_DESKTOP_BOUNDS() }));
+           });
+         }
+         var wbList = workspace.windowList();
+         for (var wi = 0; wi < wbList.length; wi++) WB_HOOK_PIP(wbList[wi]);
+         workspace.windowAdded.connect(WB_HOOK_PIP);
+         if (workspace.windowRemoved) workspace.windowRemoved.connect(WB_UNHOOK_PIP);
+",
+    );
     s
 }
 
@@ -412,5 +471,13 @@ mod tests {
         assert!(js.contains("action: action"));
         // M7: the per-lease PiP app id is reported, so the focused PiP is found without titles.
         assert!(js.contains("desktopFileName: String(w.desktopFileName"));
+        // PiP drag-to-return watcher only hooks WindowBridge PiP windows and cleans up on removal.
+        assert!(js.contains("io.windowbridge.pip.lease_"));
+        assert!(js.contains("toLowerCase().indexOf(\"io.windowbridge.pip.lease_\")"));
+        assert!(js.contains("interactiveMoveResizeStarted"));
+        assert!(js.contains("interactiveMoveResizeFinished"));
+        assert!(js.contains("windowRemoved"));
+        assert!(js.contains("delete WB_PIP_HOOKED[id]"));
+        assert!(js.contains("\"Report\", \"pip_drag\""));
     }
 }

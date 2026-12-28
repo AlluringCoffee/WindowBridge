@@ -33,8 +33,13 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// `dirs::config_dir()/WindowBridge/identity`.
+    /// `$WB_IDENTITY_DIR` if set, else `dirs::config_dir()/WindowBridge/identity`.
     pub fn default_dir() -> Result<PathBuf, IdentityError> {
+        if let Some(p) = std::env::var_os("WB_IDENTITY_DIR")
+            && !p.is_empty()
+        {
+            return Ok(PathBuf::from(p));
+        }
         Ok(dirs::config_dir()
             .ok_or(IdentityError::NoConfigDir)?
             .join("WindowBridge")

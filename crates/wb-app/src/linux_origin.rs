@@ -24,7 +24,7 @@ use crate::common::{
 use crate::kvm_x11::{Backend, WheelAcc, backend, evdev_to_keycode};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -217,22 +217,30 @@ fn root_geometry(conn: &RustConnection, root: u32, xid: u32) -> Option<[i32; 4]>
     ])
 }
 
-fn find_x11_window(pid: Option<u32>, title: Option<&str>) -> Result<X11Win> {
+fn find_x11_window(
+    xid_filter: Option<u32>,
+    pid: Option<u32>,
+    title: Option<&str>,
+) -> Result<X11Win> {
     let (conn, screen_num) = x11_connect()?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let root_h = f32::from(screen.height_in_pixels.max(1));
-    let net_client_list = intern(&conn, b"_NET_CLIENT_LIST")
-        .ok_or_else(|| anyhow!("X11 window manager does not expose _NET_CLIENT_LIST"))?;
     let net_wm_name = intern(&conn, b"_NET_WM_NAME");
     let utf8_string = intern(&conn, b"UTF8_STRING");
     let net_wm_pid = intern(&conn, b"_NET_WM_PID");
     let opacity_atom = intern(&conn, b"_NET_WM_WINDOW_OPACITY");
 
-    let rep = conn
-        .get_property(false, root, net_client_list, AtomEnum::WINDOW, 0, 1024)?
-        .reply()?;
-    let wins: Vec<u32> = rep.value32().map(|it| it.collect()).unwrap_or_default();
+    let wins: Vec<u32> = if let Some(target_xid) = xid_filter {
+        vec![target_xid]
+    } else {
+        let net_client_list = intern(&conn, b"_NET_CLIENT_LIST")
+            .ok_or_else(|| anyhow!("X11 window manager does not expose _NET_CLIENT_LIST"))?;
+        let rep = conn
+            .get_property(false, root, net_client_list, AtomEnum::WINDOW, 0, 1024)?
+            .reply()?;
+        rep.value32().map(|it| it.collect()).unwrap_or_default()
+    };
     let want_title = title.map(|t| t.to_ascii_lowercase());
     let my_pid = std::process::id();
 
@@ -298,7 +306,7 @@ fn find_x11_window(pid: Option<u32>, title: Option<&str>) -> Result<X11Win> {
             y_ratio,
         });
     }
-    bail!("no visible X11 window matched pid={pid:?}")
+    bail!("no visible X11 window matched xid={xid_filter:?} pid={pid:?}")
 }
 
 fn parse_xid(uuid: &str) -> Option<u32> {
@@ -1282,8 +1290,56 @@ pub(crate) struct SenderReg {
     pub(crate) no_video: bool,
     pub(crate) testbed: Option<std::path::PathBuf>,
     pub(crate) leases: BTreeMap<u64, OutboundLease>,
+    pub(crate) in_flight_xids: HashSet<u32>,
     pub(crate) mux_peers: BTreeMap<String, MuxPeerEntry>,
     pub(crate) outbound_dgrams: BTreeMap<u64, mpsc::UnboundedSender<Control>>,
+}
+
+/// RAII reservation of an X11 window ID while an outbound teleport is being set up so concurrent
+/// drag/CLI triggers for the same window cannot race and snapshot ghosted opacity into a second
+/// journal entry.
+struct InFlightXidGuard {
+    xid: u32,
+}
+
+impl Drop for InFlightXidGuard {
+    fn drop(&mut self) {
+        lock(reg()).in_flight_xids.remove(&self.xid);
+    }
+}
+
+fn try_reserve_xid(r: &mut SenderReg, xid: u32) -> Result<()> {
+    if r.leases.values().any(|l| l.xid == xid) || r.in_flight_xids.contains(&xid) {
+        bail!("window 0x{xid:x} is already teleported");
+    }
+    r.in_flight_xids.insert(xid);
+    Ok(())
+}
+
+/// Apply the journal deletion rule for a failed post-journal teleport rollback: remove the journal
+/// entry ONLY after restore succeeded (`Ok(_)`), leaving it on disk for startup sweep / `recover`
+/// if restore failed.
+fn settle_rollback_journal(journal: &Journal, lease_hex: &str, restore_res: Result<bool>) {
+    match restore_res {
+        Ok(_) => {
+            let _ = journal.remove(lease_hex);
+        }
+        Err(e) => {
+            warn!(
+                lease_id = %lease_hex,
+                "rollback restore failed (journal entry kept for recovery): {e:#}"
+            );
+        }
+    }
+}
+
+async fn rollback_parked_x11(journal: Journal, lease_hex: String, lin_entry: LinuxEntry) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let res =
+            x11_connect().and_then(|(conn, _)| restore_linux_entry_with(&conn, &lin_entry, false));
+        settle_rollback_journal(&journal, &lease_hex, res);
+    })
+    .await;
 }
 
 #[derive(Clone)]
@@ -1353,6 +1409,7 @@ pub fn configure(
         no_video,
         testbed,
         leases: BTreeMap::new(),
+        in_flight_xids: HashSet::new(),
         mux_peers: BTreeMap::new(),
         outbound_dgrams: BTreeMap::new(),
     }));
@@ -1366,6 +1423,7 @@ pub(crate) fn reg() -> &'static Mutex<SenderReg> {
             no_video: false,
             testbed: None,
             leases: BTreeMap::new(),
+            in_flight_xids: HashSet::new(),
             mux_peers: BTreeMap::new(),
             outbound_dgrams: BTreeMap::new(),
         })
@@ -1390,8 +1448,16 @@ pub fn outbound_status_json() -> Vec<Value> {
         .collect()
 }
 
-pub fn return_outbound(lease: Option<&str>, all: bool, reason: EndReason) -> Vec<String> {
-    let r = lock(reg());
+pub fn has_active_outbound_leases() -> bool {
+    !lock(reg()).leases.is_empty()
+}
+
+fn return_outbound_in(
+    r: &SenderReg,
+    lease: Option<&str>,
+    all: bool,
+    reason: EndReason,
+) -> Vec<String> {
     let mut out = Vec::new();
     for l in r.leases.values() {
         if !all && lease.is_some_and(|w| !l.lease_id.eq_ignore_ascii_case(w.trim())) {
@@ -1402,6 +1468,10 @@ pub fn return_outbound(lease: Option<&str>, all: bool, reason: EndReason) -> Vec
         }
     }
     out
+}
+
+pub fn return_outbound(lease: Option<&str>, all: bool, reason: EndReason) -> Vec<String> {
+    return_outbound_in(&lock(reg()), lease, all, reason)
 }
 
 pub(crate) fn resolve_target_peer(
@@ -1434,9 +1504,20 @@ pub(crate) fn resolve_target_peer(
                 .and_then(|mut it| it.next())
         })
         .ok_or_else(|| anyhow!("cannot resolve peer address {:?}", member.last_addr))?;
-        let edge = match member.side {
-            crate::desk::file::Side::Right => Edge::Left,
-            _ => Edge::Right,
+        let edge = {
+            let nodes = df.map_nodes();
+            nodes
+                .first()
+                .and_then(|me| {
+                    let target = nodes[1..]
+                        .iter()
+                        .find(|n| n.device_id.eq_ignore_ascii_case(&member.device_id))?;
+                    wb_core::map::viewer_home_edge(me, target, wb_core::map::DEFAULT_GAP_TOL)
+                })
+                .unwrap_or(match member.side {
+                    crate::desk::file::Side::Right => Edge::Left,
+                    _ => Edge::Right,
+                })
         };
         return Ok((id, pins, member.name.clone(), addr, edge));
     }
@@ -1462,19 +1543,29 @@ pub async fn start_teleport(
     park: ParkStrategy,
     peer: Option<String>,
 ) -> Value {
-    match start_teleport_inner(title, pid, park, peer).await {
+    match start_teleport_inner(None, title, pid, park, peer).await {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+/// Start an outbound teleport for a specific X11 client window ID (used by the X11 drag watcher so
+/// multi-window applications always teleport the exact window that was dragged).
+pub async fn start_teleport_xid(xid: u32, park: ParkStrategy, peer: Option<String>) -> Value {
+    match start_teleport_inner(Some(xid), None, None, park, peer).await {
         Ok(v) => v,
         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
     }
 }
 
 async fn start_teleport_inner(
+    xid_filter: Option<u32>,
     title: Option<String>,
     pid: Option<u32>,
     park: ParkStrategy,
     peer: Option<String>,
 ) -> Result<Value> {
-    if title.is_none() && pid.is_none() {
+    if xid_filter.is_none() && title.is_none() && pid.is_none() {
         bail!("--title or --pid is required");
     }
     let (allow, verify, no_video, testbed) = {
@@ -1483,14 +1574,14 @@ async fn start_teleport_inner(
     };
     let win = match tokio::task::spawn_blocking({
         let t = title.clone();
-        move || find_x11_window(pid, t.as_deref())
+        move || find_x11_window(xid_filter, pid, t.as_deref())
     })
     .await
     .context("join X11 window search")?
     {
         Ok(w) => w,
         Err(e) => {
-            if backend() == Backend::Portal {
+            if xid_filter.is_none() && backend() == Backend::Portal {
                 return crate::wayland_origin::start_wayland_teleport(title, park, peer).await;
             }
             return Err(e);
@@ -1503,9 +1594,8 @@ async fn start_teleport_inner(
             allow
         );
     }
-    if lock(reg()).leases.values().any(|l| l.xid == win.xid) {
-        bail!("window 0x{:x} is already teleported", win.xid);
-    }
+    try_reserve_xid(&mut lock(reg()), win.xid)?;
+    let _xid_guard = InFlightXidGuard { xid: win.xid };
 
     let (id, pins, peer_name, peer_addr, edge) =
         resolve_target_peer(peer.as_deref(), testbed.as_deref())?;
@@ -1641,9 +1731,13 @@ async fn start_teleport_inner(
         }
     })
     .await
-    .context("join X11 park")?
+    .context("join X11 park")
+    .and_then(|r| r)
     {
-        let _ = journal.remove(&lease_hex);
+        if close_on_end {
+            conn.close(0u32.into(), b"X11 park failed");
+        }
+        rollback_parked_x11(journal, lease_hex, lin_entry).await;
         return Err(e);
     }
 
@@ -1663,19 +1757,38 @@ async fn start_teleport_inner(
         edge,
         flags: SpawnFlags::empty(),
     };
-    let (mut control_send, control_recv, frames_send) = match (control_send, control_recv) {
-        (Some(cs), Some(cr)) => {
-            let fs = match pre_frames_send {
-                Some(f) => f,
-                None => conn.open_uni().await.context("open frame stream")?,
-            };
-            (cs, cr, fs)
-        }
+    let opened = match (control_send, control_recv) {
+        (Some(cs), Some(cr)) => match pre_frames_send {
+            Some(f) => Ok((cs, cr, f)),
+            None => conn
+                .open_uni()
+                .await
+                .context("open frame stream")
+                .map(|fs| (cs, cr, fs)),
+        },
         _ => wb_net::open_mux_lease(&conn, wire)
             .await
-            .context("open mux lease")?,
+            .context("open mux lease"),
     };
-    write_msg(&mut control_send, &spawn).await?;
+    let (mut control_send, control_recv, mut frames_send) = match opened {
+        Ok(streams) => streams,
+        Err(e) => {
+            if close_on_end {
+                conn.close(0u32.into(), b"open lease stream failed");
+            }
+            rollback_parked_x11(journal, lease_hex, lin_entry).await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = write_msg(&mut control_send, &spawn).await {
+        let _ = control_send.finish();
+        let _ = frames_send.finish();
+        if close_on_end {
+            conn.close(0u32.into(), b"send WindowSpawn failed");
+        }
+        rollback_parked_x11(journal, lease_hex, lin_entry).await;
+        return Err(e);
+    }
 
     let (stop_tx, stop_rx) = mpsc::unbounded_channel();
     let proc_name = if win.exe.is_empty() {
@@ -1788,7 +1901,7 @@ async fn run_x11_lease(
     let stop_cap_th = stop_cap.clone();
 
     // Dedicated X11 worker thread for XDamage-driven capture + synthetic input.
-    std::thread::Builder::new()
+    let cap_thread = std::thread::Builder::new()
         .name(format!("wb-x11-lease-{lease_hex}"))
         .spawn(move || {
             let Ok((conn, screen_num)) = x11_connect() else {
@@ -2230,23 +2343,20 @@ async fn run_x11_lease(
     if close_on_end {
         conn.close(0u32.into(), b"lease ended");
     }
-    {
-        let mut r = lock(reg());
-        r.leases.remove(&wire);
-        r.outbound_dgrams.remove(&wire);
-    }
+    lock(reg()).outbound_dgrams.remove(&wire);
 
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok((conn, _)) = x11_connect() {
-            match restore_linux_entry_with(&conn, &lin_entry, activate_on_restore) {
-                Ok(_) => {
-                    let _ = journal.remove(&lease_hex);
-                }
-                Err(e) => warn!(lease_id = %lease_hex, "unpark X11 window failed: {e:#}"),
-            }
+        if let Some(h) = cap_thread {
+            let _ = h.join();
         }
+        let res = x11_connect()
+            .and_then(|(conn, _)| restore_linux_entry_with(&conn, &lin_entry, activate_on_restore));
+        settle_rollback_journal(&journal, &lease_hex, res);
     })
     .await;
+    // Remove from `reg().leases` only AFTER unpark completes so a rapid re-teleport cannot
+    // snapshot ghosted opacity while the X11 window is still being restored.
+    lock(reg()).leases.remove(&wire);
     info!(
         lease_id = format_args!("{wire:016x}"),
         "Linux outbound lease ended"
@@ -2299,7 +2409,7 @@ mod tests {
             skip_pager: false,
             minimized: false,
         };
-        let entry = LeaseEntry::new_linux("dev1", "PC-Tim", ParkStrategy::AlphaGhost, lin);
+        let entry = LeaseEntry::new_linux("dev1", "win-desk", ParkStrategy::AlphaGhost, lin);
         journal.write(&entry).unwrap();
         assert_eq!(journal.list().unwrap().entries.len(), 1);
         let res = sweep_journal(&journal, None);
@@ -2318,5 +2428,100 @@ mod tests {
         data[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
         let diff = differing_tiles(&data, &mirror, w, h);
         assert_eq!(diff, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn try_reserve_xid_blocks_concurrent_duplicate_teleport() {
+        let mut r = SenderReg {
+            allow: Vec::new(),
+            verify: false,
+            no_video: false,
+            testbed: None,
+            leases: BTreeMap::new(),
+            in_flight_xids: HashSet::new(),
+            mux_peers: BTreeMap::new(),
+            outbound_dgrams: BTreeMap::new(),
+        };
+        assert!(try_reserve_xid(&mut r, 0x42).is_ok());
+        assert!(
+            try_reserve_xid(&mut r, 0x42).is_err(),
+            "in-flight XID must reject concurrent second teleport"
+        );
+        r.in_flight_xids.remove(&0x42);
+        assert!(try_reserve_xid(&mut r, 0x42).is_ok());
+    }
+
+    #[test]
+    fn settle_rollback_journal_deletes_only_when_restore_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("leases")).unwrap();
+        let lin = LinuxEntry {
+            kwin_uuid: "0x1234".into(),
+            pid: 9999,
+            resource_class: "test".into(),
+            caption: "win".into(),
+            frame_geometry: [10, 20, 640, 480],
+            opacity: 1.0,
+            keep_above: false,
+            keep_below: false,
+            skip_taskbar: false,
+            skip_switcher: false,
+            skip_pager: false,
+            minimized: false,
+        };
+        let e1 = LeaseEntry::new_linux("dev1", "win-desk", ParkStrategy::AlphaGhost, lin.clone());
+        journal.write(&e1).unwrap();
+        // Failed restore MUST keep the journal entry on disk for recovery.
+        settle_rollback_journal(&journal, &e1.lease_id, Err(anyhow!("X11 disconnected")));
+        assert_eq!(journal.list().unwrap().entries.len(), 1);
+        // Successful restore removes the journal entry cleanly.
+        settle_rollback_journal(&journal, &e1.lease_id, Ok(true));
+        assert_eq!(journal.list().unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn return_outbound_signals_shutdown_to_all_active_leases() {
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let mut r = SenderReg {
+            allow: Vec::new(),
+            verify: false,
+            no_video: false,
+            testbed: None,
+            leases: BTreeMap::new(),
+            in_flight_xids: HashSet::new(),
+            mux_peers: BTreeMap::new(),
+            outbound_dgrams: BTreeMap::new(),
+        };
+        r.leases.insert(
+            1,
+            OutboundLease {
+                lease_id: "0000000000000001".into(),
+                xid: 0x10,
+                pid: 100,
+                title: "a".into(),
+                process: "a".into(),
+                peer: "win-desk".into(),
+                park: ParkStrategy::AlphaGhost,
+                stop_tx: tx1,
+            },
+        );
+        r.leases.insert(
+            2,
+            OutboundLease {
+                lease_id: "0000000000000002".into(),
+                xid: 0x20,
+                pid: 200,
+                title: "b".into(),
+                process: "b".into(),
+                peer: "win-desk".into(),
+                park: ParkStrategy::AlphaGhost,
+                stop_tx: tx2,
+            },
+        );
+        let ids = return_outbound_in(&r, None, true, EndReason::Shutdown);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(rx1.try_recv().ok(), Some(EndReason::Shutdown));
+        assert_eq!(rx2.try_recv().ok(), Some(EndReason::Shutdown));
     }
 }

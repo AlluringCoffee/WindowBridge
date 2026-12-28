@@ -2,9 +2,9 @@
 Type=Application
 Name=WindowBridge
 GenericName=Window teleport
-Comment=Send a window from a Windows PC to this PC as a live picture-in-picture
+Comment=Teleport windows between PCs as interactive picture-in-picture with 2D KVM & LAN audio
 Exec=windowbridge-ui
 Icon=windowbridge
 Terminal=false
-Categories=Utility;Network;
+Categories=Network;RemoteAccess;
 StartupWMClass=windowbridge

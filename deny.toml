@@ -5,6 +5,11 @@ ignore = [
     # ttf-parser (via egui -> ab_glyph -> owned_ttf_parser) is unmaintained, no vulnerability. It only
     # parses the fonts egui bundles, never untrusted input. Revisit when egui moves to skrifa.
     { id = "RUSTSEC-2026-0192", reason = "unmaintained only; parses bundled fonts only" },
+    # curve25519-dalek 4.1.3 (via spake2 0.4.0): AVX-512 backend arithmetic bug only affects
+    # 4.0.0-4.1.3 when compiled with nightly on CPUs with avx512ifma+avx512vl. Stable toolchain
+    # builds (rust-toolchain.toml 1.99.1 and CI/release stable) are unaffected. No published
+    # stable spake2 release uses curve25519-dalek >= 5.1.0; revisit when spake2 updates.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 bug only affects nightly builds; stable toolchain builds are unaffected; revisit when spake2 updates" },
 ]
 
 [licenses]
@@ -27,13 +32,13 @@ allow = [
 [bans]
 multiple-versions = "warn"
 
-# Our own crates are proprietary and unpublished (workspace `publish = false`).
+# Workspace crates are dual-licensed MIT OR Apache-2.0 and not published to crates.io (`publish = false`).
 [licenses.private]
 ignore = true
 
 # egui's bundled default fonts: Hack/Noto (OFL-1.1) and Ubuntu (Ubuntu-font-1.0). Both licences
-# allow bundling fonts with proprietary software; the release must ship the font licence texts
-# (M10 packaging).
+# allow bundling fonts with MIT/Apache-2.0 software; release packages ship the font licence texts
+# via THIRD-PARTY-NOTICES.txt.
 [[licenses.exceptions]]
 crate = "epaint_default_fonts"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]

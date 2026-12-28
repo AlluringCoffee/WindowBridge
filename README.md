@@ -24,7 +24,7 @@ No accounts. No cloud relays. No telemetry. No root/admin required.
 
 ## Why WindowBridge?
 
-- **Teleport Individual Windows — Not Your Whole Desktop**: Keep Discord, a browser, an IDE, a terminal, or a live dashboard pinned on your second PC's monitor while the app keeps running natively on its home machine. Click, scroll, type, and resize right inside the PiP; press one shortcut (or click `↩ Return`) to snap it back home.
+- **Teleport Individual Windows — Not Your Whole Desktop**: Keep Discord, a browser, an IDE, a terminal, or a live dashboard pinned on your second PC's monitor while the app keeps running natively on its home machine. Drag any window across a monitor edge (or press a shortcut) to send it; click, scroll, type, and resize right inside the PiP; drag the PiP back across the edge (or click `↩ Return`) to snap it home.
 - **Pixel-Exact Text *and* 60 fps Hardware Video**: Static UI stays **bit-exact lossless** using 64×64 `LZ4` delta tiles (`0 B/s` when idle). The instant motion starts, WindowBridge switches seamlessly to hardware-accelerated **HEVC / H.264 (including 4:4:4 chroma)** (`NVENC`, `Media Foundation`, `NVDEC`, `VAAPI`, `DRM`, `V4L2`) and settles back to bit-exact pixels within `300 ms` once motion stops.
 - **Built-in 2D Multi-PC KVM & Rich Clipboard**: Arrange up to **8 computers** on a visual 2D monitor map (horizontal, vertical, L-shaped, or 2×2). Whichever physical mouse moves owns the cursor; text and lossless PNG images sync across the group while automatically ignoring private password-manager copies.
 - **Encrypted Bidirectional LAN Audio (`v1.5+`)**: Stream 48 kHz stereo desktop audio from Linux into Windows speakers (native WASAPI Event-Driven + MMCSS `Pro Audio` + smooth ±400 ppm fractional ASRC) and share your Windows microphone to Linux **on-demand** (`0%` idle CPU & `0 B/s` when silent or not recording) over the same mTLS 1.3 QUIC connection.
@@ -92,11 +92,11 @@ flowchart LR
 
 Download the latest release from [**GitHub Releases**](https://github.com/AlluringCoffee/WindowBridge/releases/latest) (no admin/root required):
 
-- **Windows 10 / 11 (x64)**: Run `WindowBridge-Setup-1.6.0-x64.exe`
-- **Linux (`x86_64`)**: Run `sh WindowBridge-1.6.0-x86_64.run` *(self-contained with bundled LGPLv2.1 FFmpeg libraries)*
+- **Windows 10 / 11 (x64)**: Run `WindowBridge-Setup-1.7.0-x64.exe`
+- **Linux (`x86_64`)**: Run `sh WindowBridge-1.7.0-x86_64.run` *(self-contained with bundled LGPLv2.1 FFmpeg libraries; native `.deb`, `.rpm`, and AUR `PKGBUILD` recipes are also available in [`packaging/linux/`](packaging/linux/README-packages.md))*
 - **Verify Integrity Offline**:
   ```bash
-  windowbridge-ui --verify-manifest manifest.json WindowBridge-Setup-1.6.0-x64.exe
+  windowbridge-ui --verify-manifest manifest.json WindowBridge-Setup-1.7.0-x64.exe
   ```
 
 ### First-Time Setup (< 2 Minutes)

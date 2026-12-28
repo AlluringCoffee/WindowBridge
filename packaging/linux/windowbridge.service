@@ -1,0 +1,13 @@
+[Unit]
+Description=WindowBridge (window teleportation, software KVM, clipboard & encrypted LAN audio)
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/windowbridge-ui --do run-engine
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target graphical-session.target

@@ -49,7 +49,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -176,6 +176,7 @@ struct SessionRec {
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     accepted_us: u64,
     lease_id: Option<u64>,
+    edge: Edge,
     title: Option<String>,
     origin: Option<String>,
     process: Option<String>,
@@ -235,6 +236,7 @@ impl Registry {
         match ev {
             UserEvent::Spawn(s) => {
                 r.lease_id = Some(s.lease_id);
+                r.edge = s.edge;
                 r.title = Some(s.title.clone());
                 r.origin = Some(s.origin_name.clone());
                 r.process = Some(s.process_name.clone());
@@ -739,106 +741,113 @@ impl PipHost for LinuxHost {
             "pip_created",
             json!({"at_us": now_us(), "title": pip.title()}),
         );
-        let Some(pend) = self.pending_x11.take() else {
-            return;
-        };
-        let Some(xid) = pip.x11_window() else {
-            return;
-        };
-        let uuid = crate::kvm_x11::format_x11_uuid(xid);
-        if let Some(r) = lock(&self.ctx.pips).get_mut(&s.lease_id) {
-            r.xid = Some(xid);
-            r.uuid = Some(uuid.clone());
-        }
-        self.x11_placed = Some((xid, s.edge));
-        self.stats.set_extra("x11_xid", json!(xid));
-        let stats = self.stats.clone();
-        let ctx = self.ctx.clone();
-        self.ctx.rt.spawn(async move {
-            let t = Instant::now();
-            let prev_uuid = pend.prev.as_ref().map(|w| w.uuid.clone());
-            let prev_is_pip = pend.prev_is_pip;
-            let rect = pend.rect;
-            let prev_for_place = pend.prev;
-            let placed = tokio::task::spawn_blocking(move || {
-                crate::kvm_x11::place_when_mapped(xid, rect, true, prev_for_place, PLACE_TIMEOUT)
-            })
-            .await;
-            let placed = match placed {
-                Ok(Ok(p)) => p,
-                Ok(Err(e)) => {
-                    error!("PiP placement failed (X11): {e:#}");
-                    stats.set_extra("pip", json!({"error": format!("{e:#}")}));
-                    return;
-                }
-                Err(e) => {
-                    error!("PiP placement task panicked (X11): {e}");
-                    return;
-                }
-            };
-            let at = now_us();
-            info!(
-                uuid = %placed.uuid,
-                geometry = ?placed.geometry,
-                keep_above = placed.keep_above,
-                stole_focus = placed.stole_focus,
-                handed_back = placed.handed_back,
-                after_ms = format_args!("{:.1}", t.elapsed().as_secs_f64() * 1e3),
-                "PiP placed (X11)"
-            );
-            emit(
-                json!({"event": "pip_placed", "at_us": at, "geometry": placed.geometry,
-                        "stole_focus": placed.stole_focus, "handed_back": placed.handed_back}),
-            );
-            let mut pip_json = json!({
-                "uuid": placed.uuid, "geometry": placed.geometry, "keep_above": placed.keep_above,
-                "stole_focus": placed.stole_focus, "handed_back": placed.handed_back,
-                "active_after": placed.active_after, "placed_us": at,
-                "place_ms": t.elapsed().as_secs_f64() * 1e3,
-            });
-            stats.set_extra("pip", pip_json.clone());
-            let mut late = Vec::new();
-            let t_placed = Instant::now();
-            for d in FOCUS_RECHECK {
-                tokio::time::sleep_until((t_placed + d).into()).await;
-                let active = match tokio::task::spawn_blocking(crate::kvm_x11::active_window).await
-                {
-                    Ok(Ok(a)) => a,
-                    Ok(Err(e)) => {
-                        warn!("focus re-check (X11): {e:#}");
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-                let ours = active.as_ref().is_some_and(|a| a.uuid == uuid);
-                let mut handed = false;
-                if ours
-                    && let Some(prev) = prev_uuid.as_deref()
-                    && prev_is_pip
-                    && !pip_live(&ctx, prev)
-                {
-                    info!("PiP took focus; the window active before was a PiP that has closed: not handed back");
-                } else if ours
-                    && let Some(prev) = prev_uuid.as_deref()
-                    && let Some(pxid) = crate::kvm_x11::parse_x11_uuid(prev)
-                {
-                    match tokio::task::spawn_blocking(move || crate::kvm_x11::activate_window(pxid))
-                        .await
-                    {
-                        Ok(Ok(w)) => {
-                            handed = true;
-                            info!(to = %w.resource_class, "PiP took focus: handed it back (X11)");
-                        }
-                        Ok(Err(e)) => warn!("hand focus back (X11): {e:#}"),
-                        Err(_) => {}
-                    }
-                }
-                late.push(json!({"after_ms": d.as_millis() as u64, "pip_active": ours,
-                                 "handed_back": handed}));
+        if let Some(xid) = pip.x11_window() {
+            let uuid = crate::kvm_x11::format_x11_uuid(xid);
+            if let Some(r) = lock(&self.ctx.pips).get_mut(&s.lease_id) {
+                r.xid = Some(xid);
+                r.uuid = Some(uuid.clone());
             }
-            pip_json["focus_rechecks"] = Value::Array(late);
-            stats.set_extra("pip", pip_json);
-        });
+            self.x11_placed = Some((xid, s.edge));
+            self.stats.set_extra("x11_xid", json!(xid));
+            let Some(pend) = self.pending_x11.take() else {
+                return;
+            };
+            let stats = self.stats.clone();
+            let ctx = self.ctx.clone();
+            self.ctx.rt.spawn(async move {
+                let t = Instant::now();
+                let prev_uuid = pend.prev.as_ref().map(|w| w.uuid.clone());
+                let prev_is_pip = pend.prev_is_pip;
+                let rect = pend.rect;
+                let prev_for_place = pend.prev;
+                let placed = tokio::task::spawn_blocking(move || {
+                    crate::kvm_x11::place_when_mapped(
+                        xid,
+                        rect,
+                        true,
+                        prev_for_place,
+                        PLACE_TIMEOUT,
+                    )
+                })
+                .await;
+                let placed = match placed {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => {
+                        error!("PiP placement failed (X11): {e:#}");
+                        stats.set_extra("pip", json!({"error": format!("{e:#}")}));
+                        return;
+                    }
+                    Err(e) => {
+                        error!("PiP placement task panicked (X11): {e}");
+                        return;
+                    }
+                };
+                let at = now_us();
+                info!(
+                    uuid = %placed.uuid,
+                    geometry = ?placed.geometry,
+                    keep_above = placed.keep_above,
+                    stole_focus = placed.stole_focus,
+                    handed_back = placed.handed_back,
+                    after_ms = format_args!("{:.1}", t.elapsed().as_secs_f64() * 1e3),
+                    "PiP placed (X11)"
+                );
+                emit(
+                    json!({"event": "pip_placed", "at_us": at, "geometry": placed.geometry,
+                            "stole_focus": placed.stole_focus, "handed_back": placed.handed_back}),
+                );
+                let mut pip_json = json!({
+                    "uuid": placed.uuid, "geometry": placed.geometry, "keep_above": placed.keep_above,
+                    "stole_focus": placed.stole_focus, "handed_back": placed.handed_back,
+                    "active_after": placed.active_after, "placed_us": at,
+                    "place_ms": t.elapsed().as_secs_f64() * 1e3,
+                });
+                stats.set_extra("pip", pip_json.clone());
+                let mut late = Vec::new();
+                let t_placed = Instant::now();
+                for d in FOCUS_RECHECK {
+                    tokio::time::sleep_until((t_placed + d).into()).await;
+                    let active =
+                        match tokio::task::spawn_blocking(crate::kvm_x11::active_window).await {
+                            Ok(Ok(a)) => a,
+                            Ok(Err(e)) => {
+                                warn!("focus re-check (X11): {e:#}");
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                    let ours = active.as_ref().is_some_and(|a| a.uuid == uuid);
+                    let mut handed = false;
+                    if ours
+                        && let Some(prev) = prev_uuid.as_deref()
+                        && prev_is_pip
+                        && !pip_live(&ctx, prev)
+                    {
+                        info!("PiP took focus; the window active before was a PiP that has closed: not handed back");
+                    } else if ours
+                        && let Some(prev) = prev_uuid.as_deref()
+                        && let Some(pxid) = crate::kvm_x11::parse_x11_uuid(prev)
+                    {
+                        match tokio::task::spawn_blocking(move || {
+                            crate::kvm_x11::activate_window(pxid)
+                        })
+                        .await
+                        {
+                            Ok(Ok(w)) => {
+                                handed = true;
+                                info!(to = %w.resource_class, "PiP took focus: handed it back (X11)");
+                            }
+                            Ok(Err(e)) => warn!("hand focus back (X11): {e:#}"),
+                            Err(_) => {}
+                        }
+                    }
+                    late.push(json!({"after_ms": d.as_millis() as u64, "pip_active": ours,
+                                     "handed_back": handed}));
+                }
+                pip_json["focus_rechecks"] = Value::Array(late);
+                stats.set_extra("pip", pip_json);
+            });
+        }
     }
 }
 
@@ -1007,6 +1016,7 @@ async fn accept_loop(
                 cmd_tx: cmd_tx.clone(),
                 accepted_us: now_us(),
                 lease_id: None,
+                edge: Edge::Right,
                 title: None,
                 origin: None,
                 process: None,
@@ -1069,6 +1079,7 @@ async fn accept_loop(
                         cmd_tx: cmd_tx.clone(),
                         accepted_us: now_us(),
                         lease_id: Some(lease_id),
+                        edge: Edge::Right,
                         title: None,
                         origin: None,
                         process: None,
@@ -1169,6 +1180,136 @@ fn pick_hotkey_lease(
         .map(|(i, _)| i)
 }
 
+/// Global handle to the live Linux viewer registry so the X11 drag watcher can recognise our own
+/// PiP windows and return them when dragged back across the edge facing their home PC.
+static LINUX_REG: OnceLock<Arc<Mutex<Registry>>> = OnceLock::new();
+
+fn live_pip_xids_in(r: &Registry) -> Vec<u32> {
+    r.live
+        .values()
+        .filter(|s| s.state == "lease")
+        .filter_map(|s| {
+            lock(&s.stats.extra)
+                .get("x11_xid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        })
+        .collect()
+}
+
+/// All live X11 PiP client window IDs owned by this agent (included alongside `_NET_CLIENT_LIST`
+/// in the X11 drag watcher so our own PiPs remain resolvable even if a WM omits them from the
+/// client list).
+pub fn live_pip_xids() -> Vec<u32> {
+    let Some(reg) = LINUX_REG.get() else {
+        return Vec::new();
+    };
+    live_pip_xids_in(&lock(reg))
+}
+
+fn pip_return_info_in(r: &Registry, xid: u32) -> Option<(u64, Edge)> {
+    for s in r.live.values() {
+        if s.state != "lease" {
+            continue;
+        }
+        let Some(lease_id) = s.lease_id else {
+            continue;
+        };
+        let rec_xid = lock(&s.stats.extra)
+            .get("x11_xid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        if rec_xid == Some(xid) {
+            return Some((lease_id, s.edge));
+        }
+    }
+    None
+}
+
+/// If `xid` is one of our live X11 PiP windows, return its `(lease_id, home_edge)`.
+pub fn pip_return_info(xid: u32) -> Option<(u64, Edge)> {
+    let reg = LINUX_REG.get()?;
+    pip_return_info_in(&lock(reg), xid)
+}
+
+/// Return a specific live inbound PiP lease on Linux (`Cmd::Close(EndReason::UserReturn)`).
+pub fn return_lease_by_id(lease_id: u64) -> bool {
+    let Some(reg) = LINUX_REG.get() else {
+        return false;
+    };
+    let r = lock(reg);
+    for s in r.live.values() {
+        if s.state == "lease" && s.lease_id == Some(lease_id) {
+            return s.cmd_tx.send(Cmd::Close(EndReason::UserReturn)).is_ok();
+        }
+    }
+    false
+}
+
+/// Parse a 4-element integer array (`[x, y, w, h]`) from a KWin `pip_drag` JSON payload.
+fn parse_rect4(v: Option<&Value>) -> Option<[i32; 4]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_i64()? as i32,
+        arr[1].as_i64()? as i32,
+        arr[2].as_i64()? as i32,
+        arr[3].as_i64()? as i32,
+    ])
+}
+
+/// Parse a lease id from a KWin `pip_drag` `appId` (`io.windowbridge.pip.lease_<16 hex>`,
+/// case-insensitive, tolerating an optional `.desktop` suffix).
+fn parse_pip_drag_lease_id(app_id: &str) -> Option<u64> {
+    let lower = app_id.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("io.windowbridge.pip.lease_")?;
+    let hex = rest.strip_suffix(".desktop").unwrap_or(rest);
+    parse_lease(hex)
+}
+
+/// Handle a `pip_drag` report from the KWin script on KDE Wayland: if the dragged PiP crossed the
+/// edge facing its home PC, end the lease with `EndReason::UserReturn`.
+fn on_pip_drag(reg: &Mutex<Registry>, payload: &Value) {
+    let Some(app_id) = payload.get("appId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(lease_id) = parse_pip_drag_lease_id(app_id) else {
+        return;
+    };
+    let Some(old_rect) = parse_rect4(payload.get("old")) else {
+        return;
+    };
+    let Some(new_rect) = parse_rect4(payload.get("cur")) else {
+        return;
+    };
+    let Some(desktop) = parse_rect4(payload.get("desktop")) else {
+        return;
+    };
+    let cursor = payload
+        .get("cursor")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 2)
+        .and_then(|a| Some((a[0].as_i64()? as i32, a[1].as_i64()? as i32)));
+    let r = lock(reg);
+    let Some(s) = r
+        .live
+        .values()
+        .find(|s| s.state == "lease" && s.lease_id == Some(lease_id))
+    else {
+        return;
+    };
+    if wb_core::map::detect_pip_drag_return(desktop, old_rect, new_rect, cursor, s.edge, true) {
+        info!(
+            lease_id = format_args!("{lease_id:016x}"),
+            edge = ?s.edge,
+            "PiP dragged back across home edge (KWin): returning window"
+        );
+        let _ = s.cmd_tx.send(Cmd::Close(EndReason::UserReturn));
+    }
+}
+
 /// A `hotkey` report from the KWin script: return a lease exactly like the control socket's
 /// `return` (and the HUD button): `Cmd::Close(UserReturn)` on its session.
 fn on_hotkey(reg: &Mutex<Registry>, layout: &Layout, payload: &Value) {
@@ -1238,7 +1379,7 @@ fn shortcut_plan(layout: &Layout, mods: &str) -> Result<Vec<Shortcut>> {
         sides.push((PeerSide::Right, p.to_owned()));
     }
     if sides.is_empty() {
-        sides.push((PeerSide::Right, "PC-Tim".into()));
+        sides.push((PeerSide::Right, "win-desk".into()));
     }
     let arrow_of = |side: PeerSide| match side {
         PeerSide::Left => "Left",
@@ -1933,6 +2074,7 @@ pub fn run(a: LinuxAgentArgs) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = Arc::new(Mutex::new(event_loop.create_proxy()));
     let reg = Arc::new(Mutex::new(Registry::default()));
+    let _ = LINUX_REG.set(reg.clone());
     // Hotkeys: a persistent KWin script (a stale one of a crashed agent is replaced). The `hotkey`
     // reports are handled either way: `--no-hotkey` only skips registering the keys in KWin (the
     // harness drives the same `Report("hotkey", ..)` D-Bus call a KWin shortcut makes).
@@ -1991,6 +2133,8 @@ pub fn run(a: LinuxAgentArgs) -> Result<()> {
                 if ev.kind == "hotkey" {
                     let l = lock(&layout).clone();
                     on_hotkey(&reg_h, &l, &ev.payload);
+                } else if ev.kind == "pip_drag" {
+                    on_pip_drag(&reg_h, &ev.payload);
                 } else {
                     tracing::debug!(kind = %ev.kind, "unhandled KWin report");
                 }
@@ -2130,6 +2274,7 @@ pub fn run(a: LinuxAgentArgs) -> Result<()> {
                 _ = int.recv() => "SIGINT",
                 _ = hup.recv() => "SIGHUP",
             };
+            let _ = crate::linux_origin::return_outbound(None, true, EndReason::Shutdown);
             let _ = lock(&proxy3).send_event(AgentEv::Shutdown(name.into()));
         });
         info!(%bound, startup_ms = t_start.elapsed().as_millis() as u64, "agent (viewer role) listening");
@@ -2146,6 +2291,13 @@ pub fn run(a: LinuxAgentArgs) -> Result<()> {
         .run_app(&mut mux)
         .map_err(|e| anyhow!("event loop: {e}"));
     drop(mux);
+    // Ensure every outbound Linux X11 lease is unparked cleanly before shutting down Tokio.
+    let _ = crate::linux_origin::return_outbound(None, true, EndReason::Shutdown);
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while crate::linux_origin::has_active_outbound_leases() && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    crate::linux_origin::startup_sweep();
     if let Some((handle, stop)) = kvm_task {
         // Release anything the peer still holds and close the portal session.
         let _ = stop.send(());
@@ -2222,15 +2374,15 @@ mod tests {
 
     #[test]
     fn selectors_are_unique_per_lease_even_with_equal_captions() {
-        let a = pip_selector(42, 1, pip_title("New Tab", "PC-Tim"));
-        let b = pip_selector(42, 2, pip_title("New Tab", "PC-Tim"));
+        let a = pip_selector(42, 1, pip_title("New Tab", "win-desk"));
+        let b = pip_selector(42, 2, pip_title("New Tab", "win-desk"));
         assert_eq!(a.caption_prefix, b.caption_prefix);
         assert_ne!(a, b);
         assert_ne!(a.resource_class_or_app_id, b.resource_class_or_app_id);
         assert!(a.validate().is_ok() && b.validate().is_ok());
         // An empty title still gives a non-empty caption guard.
         assert!(
-            pip_selector(42, 3, pip_title("", "PC-Tim"))
+            pip_selector(42, 3, pip_title("", "win-desk"))
                 .validate()
                 .is_ok()
         );
@@ -2240,7 +2392,7 @@ mod tests {
     fn shortcut_plan_follows_layout() {
         let lay = Layout {
             left: None,
-            right: Some("PC-Tim".into()),
+            right: Some("win-desk".into()),
         };
         let p = shortcut_plan(&lay, "win+shift+alt").unwrap();
         assert_eq!(p.len(), 2);
@@ -2257,7 +2409,7 @@ mod tests {
     fn shortcut_plan_has_return_and_pull() {
         let right = Layout {
             left: None,
-            right: Some("PC-Tim".into()),
+            right: Some("win-desk".into()),
         };
         let p = shortcut_plan(&right, "win+shift+alt").unwrap();
         let names: Vec<(&str, &str, &str)> = p
@@ -2276,7 +2428,7 @@ mod tests {
             ]
         );
         let left = Layout {
-            left: Some("PC-Tim".into()),
+            left: Some("win-desk".into()),
             right: None,
         };
         let p = shortcut_plan(&left, "ctrl+alt").unwrap();
@@ -2309,36 +2461,39 @@ mod tests {
             has_lease,
         };
         let cands = [
-            c(1, Some("PC-Tim"), true),
-            c(2, Some("PC-Tim"), false),
+            c(1, Some("win-desk"), true),
+            c(2, Some("win-desk"), false),
             c(3, Some("other"), false),
         ];
-        assert_eq!(pull_target(&cands, Some("pc-tim")), PullTarget::Send(2));
+        assert_eq!(pull_target(&cands, Some("WIN-DESK")), PullTarget::Send(2));
         // Two idle sessions (a stale one of a restarted origin): the newest wins.
-        let two = [c(5, Some("PC-Tim"), false), c(6, Some("PC-Tim"), false)];
-        assert_eq!(pull_target(&two, Some("PC-Tim")), PullTarget::Send(6));
+        let two = [c(5, Some("win-desk"), false), c(6, Some("win-desk"), false)];
+        assert_eq!(pull_target(&two, Some("win-desk")), PullTarget::Send(6));
         // M7: the peer already shows PiPs and has no idle session (at its cap, or the next
         // connection is still being dialled): ask through the newest one; the origin decides.
         assert_eq!(
             pull_target(
-                &[c(1, Some("PC-Tim"), true), c(3, Some("PC-Tim"), true)],
-                Some("PC-Tim")
+                &[c(1, Some("win-desk"), true), c(3, Some("win-desk"), true)],
+                Some("win-desk")
             ),
             PullTarget::Send(3)
         );
         // An idle session wins even when it is older.
         assert_eq!(
             pull_target(
-                &[c(1, Some("PC-Tim"), false), c(3, Some("PC-Tim"), true)],
-                Some("PC-Tim")
+                &[c(1, Some("win-desk"), false), c(3, Some("win-desk"), true)],
+                Some("win-desk")
             ),
             PullTarget::Send(1)
         );
-        assert_eq!(pull_target(&cands[2..], Some("PC-Tim")), PullTarget::NoPeer);
-        assert_eq!(pull_target(&[], Some("PC-Tim")), PullTarget::NoPeer);
+        assert_eq!(
+            pull_target(&cands[2..], Some("win-desk")),
+            PullTarget::NoPeer
+        );
+        assert_eq!(pull_target(&[], Some("win-desk")), PullTarget::NoPeer);
         assert_eq!(pull_target(&[c(4, None, false)], None), PullTarget::Send(4));
         assert_eq!(
-            pull_target(&[c(4, None, false)], Some("PC-Tim")),
+            pull_target(&[c(4, None, false)], Some("win-desk")),
             PullTarget::NoPeer
         );
     }
@@ -2347,6 +2502,107 @@ mod tests {
     fn lease_ids_are_hex() {
         assert_eq!(parse_lease("00000000000000ff"), Some(255));
         assert_eq!(parse_lease("xyz"), None);
+    }
+
+    #[test]
+    fn parse_pip_drag_lease_id_accepts_case_and_desktop_suffix() {
+        assert_eq!(
+            parse_pip_drag_lease_id("io.windowbridge.pip.lease_00000000000000ab"),
+            Some(0xab)
+        );
+        assert_eq!(
+            parse_pip_drag_lease_id("IO.WindowBridge.PiP.Lease_00000000000000AB.desktop"),
+            Some(0xab)
+        );
+        assert_eq!(parse_pip_drag_lease_id("org.kde.konsole"), None);
+        assert_eq!(
+            parse_pip_drag_lease_id("io.windowbridge.pip.lease_nothex"),
+            None
+        );
+    }
+
+    #[test]
+    fn live_pip_xids_and_on_pip_drag_handle_active_leases_only() {
+        let mut reg = Registry::default();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let stats1 = Arc::new(AppStats::new("viewer"));
+        stats1.set_extra("x11_xid", json!(0x4200u64));
+        reg.live.insert(
+            1,
+            SessionRec {
+                slot: 1,
+                peer_addr: "192.0.2.10:49200".into(),
+                stats: stats1,
+                cmd_tx: tx1,
+                accepted_us: 1,
+                lease_id: Some(0xab),
+                edge: Edge::Right,
+                title: Some("Notepad".into()),
+                origin: Some("win-desk".into()),
+                process: Some("notepad.exe".into()),
+                spawn_us: 2,
+                state: "lease",
+                end_reason: None,
+                ended_us: 0,
+                hud: None,
+            },
+        );
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let stats2 = Arc::new(AppStats::new("viewer"));
+        stats2.set_extra("x11_xid", json!(0x9999u64));
+        reg.live.insert(
+            2,
+            SessionRec {
+                slot: 2,
+                peer_addr: "192.0.2.10:49201".into(),
+                stats: stats2,
+                cmd_tx: tx2,
+                accepted_us: 1,
+                lease_id: Some(0xcd),
+                edge: Edge::Right,
+                title: None,
+                origin: None,
+                process: None,
+                spawn_us: 0,
+                state: "connected",
+                end_reason: None,
+                ended_us: 0,
+                hud: None,
+            },
+        );
+        assert_eq!(live_pip_xids_in(&reg), vec![0x4200]);
+        assert_eq!(pip_return_info_in(&reg, 0x4200), Some((0xab, Edge::Right)));
+        assert_eq!(pip_return_info_in(&reg, 0x9999), None);
+
+        let m = Mutex::new(reg);
+        // Vertical slide along docked right edge must NOT return the lease.
+        on_pip_drag(
+            &m,
+            &json!({
+                "appId": "IO.WindowBridge.PiP.Lease_00000000000000AB.desktop",
+                "old": [2480, 100, 960, 540],
+                "cur": [2480, 300, 960, 540],
+                "cursor": [3436, 320],
+                "desktop": [0, 0, 3440, 1440],
+            }),
+        );
+        assert!(rx1.try_recv().is_err());
+
+        // Pushing flush against right edge with mixed-case .desktop appId MUST return the lease.
+        on_pip_drag(
+            &m,
+            &json!({
+                "appId": "IO.WindowBridge.PiP.Lease_00000000000000AB.desktop",
+                "old": [2200, 200, 960, 540],
+                "cur": [2480, 200, 960, 540],
+                "cursor": [3438, 220],
+                "desktop": [0, 0, 3440, 1440],
+            }),
+        );
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(Cmd::Close(EndReason::UserReturn))
+        ));
     }
 
     #[test]

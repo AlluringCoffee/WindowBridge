@@ -1,4 +1,4 @@
-# WindowBridge 1.6 User Guide
+# WindowBridge 1.7 User Guide
 
 WindowBridge is an open-source (`MIT OR Apache-2.0`) tool that turns up to **8 computers** (Windows 10/11, any modern x86-64 Linux desktop, and
 Raspberry Pi 4/5 on ARM64) into one seamless desk:
@@ -30,12 +30,15 @@ Raspberry Pi 4/5 on ARM64) into one seamless desk:
 ## 2. Installation (No Root / No Admin Required)
 
 ### Windows 10 / 11
-1. Run `WindowBridge-Setup-1.6.0-x64.exe`.
+1. Run `WindowBridge-Setup-1.7.0-x64.exe`.
 2. It installs under `%LOCALAPPDATA%\Programs\WindowBridge`, creates Start Menu and *Installed Apps*
    entries, and offers a one-time UAC prompt to open inbound `UDP 49200` in Windows Firewall.
 
-### Linux (`x86_64` and `aarch64` / Raspberry Pi)
-1. Run `sh WindowBridge-1.6.0-x86_64.run` (or `WindowBridge-1.6.0-aarch64.run` on Raspberry Pi).
+### Linux (`x86_64` & `aarch64`)
+1. Run `sh WindowBridge-1.7.0-x86_64.run` (or `sh WindowBridge-1.7.0-aarch64.run` on ARM64 Linux —
+   note that ARM64 `.run` bundles are built in CI, while physical Raspberry Pi 4/5 hardware soak
+   verification remains on the `v1.x` roadmap). Native `.deb`, `.rpm`, and AUR `PKGBUILD` recipes
+   are also provided under `packaging/linux/`.
 2. No `sudo` or system FFmpeg packages are required: the self-contained bundle installs into
    `~/.local/share/WindowBridge` (including its own LGPLv2.1 `libavcodec` + `libavutil` in `lib/`),
    links `windowbridge` and `windowbridge-ui` into `~/.local/bin`, registers the desktop launcher
@@ -66,6 +69,14 @@ Raspberry Pi 4/5 on ARM64) into one seamless desk:
 
 ## 4. Sending & Returning Windows
 
+- **Drag to Edge (Windows & Linux X11):** Drag any non-maximised window by its title bar across the
+  monitor edge facing another computer on your 2D screen map and release it. WindowBridge detects
+  the seam crossing, restores the window's clean pre-drag coordinates before parking (so Return puts
+  it back fully on-screen), and teleports it to the neighbour on that edge. Maximised windows,
+  window-snap resizes, and small edge nudges are ignored so normal window management stays intact.
+  To send a teleported window back home, drag its picture-in-picture window back across the monitor
+  edge facing its home computer (supported on Windows, Linux X11, and KDE Plasma Wayland).
+  *(On Linux X11, set `WB_NO_DRAG_TELEPORT=1` to disable the drag watcher if you prefer hotkeys only.)*
 - **Directional Hotkeys:** Focus any window and press `Win+Shift+Alt+Left/Right/Up/Down` to send it
   to the neighbour in that direction. Press the opposite arrow (or click `↩ Return` in the PiP's
   hover bar) to bring it right back to its exact original placement.

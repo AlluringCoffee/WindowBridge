@@ -1,0 +1,256 @@
+name: Release (Draft)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag name when testing release builds manually (no release created unless triggered by a v* tag)"
+        required: false
+        default: ""
+
+# Strict least-privilege: zero permissions by default; only the final draft-release job requests contents: write.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  FFMPEG_VERSION: "9.1"
+  FFMPEG_URL: "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+  # Verified SHA-256 of upstream ffmpeg-9.1.tar.xz (released 2026-11-20; cross-checked against Debian, FreshPorts, Yocto, and Yggdrasil).
+  FFMPEG_SHA256: "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+
+jobs:
+  verify:
+    name: Audit (fmt + cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check
+
+  build-windows-x64:
+    name: Build Windows (x64)
+    needs: [verify]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Package Windows release artifacts (CI-local)
+        shell: pwsh
+        run: |
+          python tools/package_release.py --ci-local --platform windows --dist dist
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: |
+            dist/WindowBridge-*-windows-x64.zip
+            dist/WindowBridge-Setup-*-x64.exe
+            dist/THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: [verify]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux build dependencies
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          EXTRA_PKGS=""
+          if [ "$MATRIX_ARCH" = "x86_64" ]; then
+            EXTRA_PKGS="libffmpeg-nvenc-dev"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            xz-utils \
+            pkg-config \
+            nasm \
+            yasm \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libasound2-dev \
+            libva-dev \
+            libdrm-dev \
+            $EXTRA_PKGS
+
+      - name: Build bundled LGPLv2.1 FFmpeg ${{ env.FFMPEG_VERSION }} from source
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/ffmpeg-build"
+          PREFIX="$RUNNER_TEMP/ffmpeg-lgpl"
+          mkdir -p "$WORK" "$PREFIX"
+          cd "$WORK"
+
+          curl -fsSL --retry 3 --output "ffmpeg-${FFMPEG_VERSION}.tar.xz" "$FFMPEG_URL"
+          printf '%s  %s\n' "$FFMPEG_SHA256" "ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha256sum -c -
+
+          tar -xJf "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          cd "ffmpeg-${FFMPEG_VERSION}"
+
+          COMMON_FLAGS=(
+            --prefix="$PREFIX"
+            --disable-all
+            --disable-autodetect
+            --disable-gpl
+            --disable-nonfree
+            --disable-version3
+            --disable-doc
+            --disable-programs
+            --disable-debug
+            --disable-static
+            --enable-shared
+            --enable-pthreads
+            --enable-avutil
+            --enable-avcodec
+            --enable-decoder=h264,hevc,h264_v4l2m2m,hevc_v4l2m2m
+            --enable-vaapi
+            --enable-hwaccel=h264_vaapi,hevc_vaapi
+            --enable-libdrm
+            --enable-v4l2-m2m
+          )
+
+          # Enable MIT-licensed ffnvcodec / NVDEC on x86_64 when the installed headers satisfy FFmpeg 9.1.
+          if [ "$MATRIX_ARCH" = "x86_64" ] && pkg-config --exists ffnvcodec; then
+            if ./configure "${COMMON_FLAGS[@]}" --enable-ffnvcodec --enable-nvdec --enable-hwaccel=h264_nvdec,hevc_nvdec; then
+              echo "Configured FFmpeg ${FFMPEG_VERSION} (LGPLv2.1) with NVDEC + VAAPI + DRM + V4L2"
+            else
+              echo "ffnvcodec headers incompatible with FFmpeg ${FFMPEG_VERSION}; retrying without NVDEC"
+              ./configure "${COMMON_FLAGS[@]}"
+            fi
+          else
+            ./configure "${COMMON_FLAGS[@]}"
+          fi
+
+          # Hard guardrail: fail if config.h is missing or if GPL, nonfree, version3, or LGPLv3 was enabled.
+          test -f config.h
+          if grep -Eq '^#define CONFIG_(GPL|NONFREE|VERSION3|LGPLV3|GPLV3) 1$' config.h; then
+            echo "ERROR: non-LGPLv2.1 configuration detected in config.h" >&2
+            grep -E '^#define CONFIG_(GPL|NONFREE|VERSION3|LGPLV3|GPLV3)' config.h >&2
+            exit 1
+          fi
+          for sym in CONFIG_GPL CONFIG_NONFREE CONFIG_VERSION3 CONFIG_LGPLV3 CONFIG_GPLV3; do
+            grep -Eq "^#define ${sym} 0$" config.h || { echo "ERROR: ${sym} is not 0 in config.h" >&2; exit 1; }
+          done
+
+          make -j"$(nproc)"
+          make install
+
+          # Verify exact ABI SONAMEs expected by wb-codec (`libavcodec.so.63`, `libavutil.so.61`).
+          test -f "$PREFIX/lib/libavcodec.so.63"
+          test -f "$PREFIX/lib/libavutil.so.61"
+          cp COPYING.LGPLv2.1 "$PREFIX/lib/COPYING.LGPLv2.1"
+          ls -la "$PREFIX/lib"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Package Linux (${{ matrix.arch }}) release artifacts (CI-local)
+        shell: bash
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python3 tools/package_release.py \
+            --ci-local \
+            --platform linux \
+            --linux-arch "$MATRIX_ARCH" \
+            --ffmpeg-lib-dir "$RUNNER_TEMP/ffmpeg-lgpl/lib" \
+            --dist dist
+
+      - name: Upload Linux (${{ matrix.arch }}) artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist/WindowBridge-*-linux-${{ matrix.arch }}.tar.gz
+            dist/WindowBridge-*-${{ matrix.arch }}.run
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    name: Create Draft GitHub Release
+    needs: [build-windows-x64, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and manifest.json
+        run: |
+          python3 tools/sign_release.py --dist dist --manifest-only
+          python3 tools/sign_release.py --dist dist --verify
+          ls -la dist
+      - name: Create DRAFT release only (never auto-publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          if [ "$RELEASE_TAG" != "v${CARGO_VERSION}" ]; then
+            echo "ERROR: tag '$RELEASE_TAG' does not match Cargo.toml workspace version 'v${CARGO_VERSION}'" >&2
+            exit 1
+          fi
+          ASSETS=(dist/WindowBridge-* dist/SHA256SUMS.txt dist/manifest.json)
+          if [ -f dist/THIRD-PARTY-NOTICES.txt ]; then
+            ASSETS+=(dist/THIRD-PARTY-NOTICES.txt)
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --draft \
+              --title "WindowBridge $RELEASE_TAG" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi

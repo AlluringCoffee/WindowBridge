@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Build the WindowBridge release archives (Python 3.11+, stdlib only, run from Windows).
+"""Build the WindowBridge release archives (Python 3.11+, stdlib only).
 
+Default mode (run from Windows, builds Linux over SSH):
     python tools/package_release.py [--skip-windows-build] [--skip-linux-build] [--allow-missing-ui]
                                     [--installers-only] [--dist DIR] [--binaries-dir DIR] [--remote-base REL]
+
+CI-local mode (no SSH; builds and packages only the local host platform):
+    python tools/package_release.py --ci-local [--platform {windows,linux}] [--linux-arch {x86_64,aarch64}]
+                                    [--ffmpeg-lib-dir DIR] [--target TRIPLE]
+                                    [--skip-windows-build] [--skip-linux-build] [--installers-only] [--dist DIR]
 
 Steps
   1. version from the workspace Cargo.toml
   2. Windows: `cargo build --release -p wb-app -p wb-ui`          (skip: --skip-windows-build)
   3. Linux:   stream the source tree (git ls-files -co --exclude-standard, minus docs/evidence and target)
-              to linux-ai:~/scratch/wb-release/src as a binary tar over ssh, `cargo build --release -p wb-app
+              to linux-builder:~/scratch/wb-release/src as a binary tar over ssh, `cargo build --release -p wb-app
               -p wb-ui` there, build the .tar.gz ON LINUX (so executable bits survive) and scp it back
                                                                    (skip: --skip-linux-build)
   4. dist/WindowBridge-<ver>-windows-x64.zip, -linux-x86_64.tar.gz and -all.zip (+ README.txt, SHA256SUMS.txt)
@@ -16,17 +22,17 @@ Steps
      payload (both exes + documents) embedded via WB_SETUP_PAYLOAD (built even with --skip-windows-build,
      because the payload must match the binaries); verified by running `<exe> --list-payload` (no side effects)
   6. dist/WindowBridge-<ver>-x86_64.run      the Linux single-file installer: packaging/linux/run-header.sh + the
-     staged package as tar.gz, assembled ON linux-ai; verified there with `--check` and `--extract-only`
+     staged package as tar.gz, assembled ON linux-builder; verified there with `--check` and `--extract-only`
 
 Test options (they never touch the shared build outputs):
   --installers-only    only build the two installers (not the zip / tar.gz / all.zip)
   --dist DIR           write outputs to DIR instead of dist/
   --binaries-dir DIR   read windowbridge.exe / windowbridge-ui.exe from DIR instead of <target>/release
-  --remote-base REL    linux-ai work folder (relative to $HOME) instead of scratch/wb-release; its target/release
+  --remote-base REL    linux-builder work folder (relative to $HOME) instead of scratch/wb-release; its target/release
                        must hold the Linux binaries when --skip-linux-build is used
 
 Safety: this script never starts, stops or talks to a WindowBridge engine, never touches
-~/scratch/wb-m7 on linux-ai (it only uses ~/scratch/wb-release) and uses no sudo.
+~/scratch/wb-m7 on linux-builder (it only uses ~/scratch/wb-release) and uses no sudo.
 
 --allow-missing-ui is a TEST flag: wb-ui is not built, and a placeholder file stands in for a missing
 windowbridge-ui binary / INSTRUCTIONS.md. Archives made that way are named ...-TESTONLY... so they cannot be
@@ -38,13 +44,16 @@ import argparse
 import hashlib
 import io
 import os
+import platform
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 import zlib
@@ -53,7 +62,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "packaging"
 DIST = ROOT / "dist"
-SSH_HOST = "linux-ai"
+SSH_HOST = os.environ.get("WB_LINUX_SSH_HOST", "linux-builder")
 REMOTE_BASE = "scratch/wb-release"  # relative to the remote $HOME; never touches scratch/wb-m7
 PLACEHOLDER = b"PLACEHOLDER: the real wb-ui binary / document was not available. TEST ARCHIVE ONLY, do not distribute.\n"
 
@@ -108,7 +117,7 @@ SSH_OPTS = ["-o", "BatchMode=yes"]
 
 
 def ssh_script(script: str, what: str) -> None:
-    """Run a shell script on linux-ai via `ssh bash -s`, sent as bytes (LF endings, never text mode)."""
+    """Run a shell script on linux-builder via `ssh bash -s`, sent as bytes (LF endings, never text mode)."""
     data = script.replace("\r\n", "\n").encode("utf-8")
     r = subprocess.run(["ssh", *SSH_OPTS, SSH_HOST, "bash", "-s"], input=data)  # bytes in => binary stdin
     if r.returncode != 0:
@@ -126,8 +135,8 @@ def ssh_capture(script: str, what: str) -> str:
 
 
 def ssh_tar_upload(add_members, remote_cmd: str, what: str) -> None:
-    """Stream a tar built by `add_members(tarfile)` into `ssh linux-ai <remote_cmd>` (binary pipe)."""
-    # linux-ai's login shell may not be POSIX: always hand the command to bash explicitly.
+    """Stream a tar built by `add_members(tarfile)` into `ssh linux-builder <remote_cmd>` (binary pipe)."""
+    # linux-builder's login shell may not be POSIX: always hand the command to bash explicitly.
     p = subprocess.Popen(["ssh", *SSH_OPTS, SSH_HOST, "bash -c " + shlex.quote(remote_cmd)], stdin=subprocess.PIPE)
     assert p.stdin is not None
     try:
@@ -169,7 +178,7 @@ def release_env() -> dict:
 def windows_build(allow_missing_ui: bool) -> None:
     step("Windows: cargo build --release")
     pkgs = ["-p", "wb-app"] if allow_missing_ui else ["-p", "wb-app", "-p", "wb-ui"]
-    r = subprocess.run(["cargo", "build", "--release", *pkgs], cwd=ROOT, env=release_env())
+    r = subprocess.run(["cargo", "build", "--release", "--locked", *pkgs], cwd=ROOT, env=release_env())
     if r.returncode != 0:
         die("Windows cargo build failed")
 
@@ -195,7 +204,7 @@ def source_files() -> list[str]:
 
 
 def linux_sync_and_build(allow_missing_ui: bool, linux_arch: str = "x86_64") -> None:
-    step("Linux: sync source tree to linux-ai")
+    step("Linux: sync source tree to linux-builder")
     files = source_files()
     print(f"{len(files)} files")
 
@@ -241,10 +250,10 @@ if [ "{linux_arch}" = "aarch64" ] && [ "$HOST_M" != "aarch64" ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$WRAP"
         fi
     fi
-    cargo build --release --target {target_triple} {pkgs}
+    cargo build --release --locked --target {target_triple} {pkgs}
     ls -l "$CARGO_TARGET_DIR/{target_triple}/release/windowbridge"
 else
-    cargo build --release {pkgs}
+    cargo build --release --locked {pkgs}
     ls -l "$CARGO_TARGET_DIR/release/windowbridge"
 fi
 """,
@@ -315,8 +324,8 @@ def build_windows_zip(out: Path, files: dict[str, bytes]) -> None:
 
 
 def build_linux_stage(docs: dict[str, bytes], allow_missing_ui: bool, linux_arch: str = "x86_64") -> None:
-    """Upload the documents + scripts and add the binaries into linux-ai:<remote>/stage/WindowBridge."""
-    step(f"Linux ({linux_arch}): stage the package (on linux-ai)")
+    """Upload the documents + scripts and add the binaries into linux-builder:<remote>/stage/WindowBridge."""
+    step(f"Linux ({linux_arch}): stage the package (on linux-builder)")
     for n in LINUX_FILES:
         data = read_pkg(n, "linux")
         if n.endswith((".sh", ".desktop")) and b"\r" in data:
@@ -375,8 +384,8 @@ ls -l "$S/WindowBridge"
 
 
 def build_linux_tarball(out: Path) -> None:
-    """Create the .tar.gz from the staged package on linux-ai and scp it back."""
-    step(f"Assemble {out.name} (on linux-ai)")
+    """Create the .tar.gz from the staged package on linux-builder and scp it back."""
+    step(f"Assemble {out.name} (on linux-builder)")
     ssh_script(
         f"""set -eu
 B="$HOME/{REMOTE_BASE}"
@@ -394,8 +403,8 @@ ls -l "$OUT/{out.name}"
         die("scp of the Linux tarball failed")
 
 
-def verify_archives(win_zip: Path, lin_tar: Path) -> None:
-    step("Verify archives")
+def verify_windows_zip(win_zip: Path) -> None:
+    step(f"Verify {win_zip.name}")
     need_win = {"windowbridge-ui.exe", "windowbridge.exe", "Uninstall.cmd", *DOCS}
     with zipfile.ZipFile(win_zip) as z:
         have = {n.split("/", 1)[1] for n in z.namelist() if "/" in n}
@@ -403,6 +412,11 @@ def verify_archives(win_zip: Path, lin_tar: Path) -> None:
             die("windows zip failed integrity test")
     if need_win - have:
         die(f"windows zip is missing {sorted(need_win - have)}")
+    print("windows zip contains every expected file")
+
+
+def verify_linux_tarball(lin_tar: Path) -> None:
+    step(f"Verify {lin_tar.name}")
     need_lin = {"windowbridge-ui", "windowbridge", *LINUX_FILES, *DOCS}
     with tarfile.open(lin_tar, "r:gz") as tf:
         members = {m.name.split("/", 1)[1]: m for m in tf.getmembers() if m.isfile() and "/" in m.name}
@@ -411,7 +425,214 @@ def verify_archives(win_zip: Path, lin_tar: Path) -> None:
     for n in ("windowbridge-ui", "windowbridge", "install.sh", "uninstall.sh"):
         if not members[n].mode & 0o111:
             die(f"{n} lost its executable bit in the Linux tarball")
-    print("windows zip and linux tar.gz contain every expected file; executable bits intact")
+    print("linux tar.gz contains every expected file; executable bits intact")
+
+
+def verify_archives(win_zip: Path, lin_tar: Path) -> None:
+    verify_windows_zip(win_zip)
+    verify_linux_tarball(lin_tar)
+
+
+# ------------------------------------------------------------------------------- CI-local Linux helpers
+def local_linux_target_triple(linux_arch: str, explicit_target: str | None) -> str | None:
+    if explicit_target:
+        return explicit_target
+    host = platform.machine().lower()
+    host_is_arm64 = host in ("aarch64", "arm64")
+    if linux_arch == "aarch64" and not host_is_arm64:
+        return "aarch64-unknown-linux-gnu"
+    if linux_arch == "x86_64" and host_is_arm64:
+        return "x86_64-unknown-linux-gnu"
+    return None
+
+
+def local_linux_build(allow_missing_ui: bool, linux_arch: str, target_triple: str | None) -> None:
+    step(f"Linux ({linux_arch}, local): cargo build --release")
+    pkgs = ["-p", "wb-app"] if allow_missing_ui else ["-p", "wb-app", "-p", "wb-ui"]
+    env = env_with_cargo()
+    home = str(Path.home())
+    extra_flags = [
+        f"--remap-path-prefix={ROOT}=windowbridge",
+        f"--remap-path-prefix={home}=~",
+        "-C",
+        "link-arg=-Wl,-rpath,$ORIGIN/lib",
+    ]
+    existing = env.get("RUSTFLAGS", "").strip()
+    env["RUSTFLAGS"] = f"{existing} {' '.join(extra_flags)}".strip()
+    env["CARGO_PROFILE_RELEASE_STRIP"] = "symbols"
+    cmd = ["cargo", "build", "--release", "--locked"]
+    if target_triple:
+        cmd += ["--target", target_triple]
+        if target_triple == "aarch64-unknown-linux-gnu" and not env.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"):
+            if shutil.which("aarch64-linux-gnu-gcc"):
+                env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "aarch64-linux-gnu-gcc"
+    cmd += pkgs
+    r = subprocess.run(cmd, cwd=ROOT, env=env)
+    if r.returncode != 0:
+        die(f"local Linux cargo build failed ({linux_arch})")
+
+
+def build_linux_stage_local(
+    stage: Path,
+    docs: dict[str, bytes],
+    allow_missing_ui: bool,
+    target_triple: str | None,
+    ffmpeg_lib_dir: Path | None,
+) -> Path:
+    step("Linux (local): stage the package")
+    for n in LINUX_FILES:
+        data = read_pkg(n, "linux")
+        if n.endswith((".sh", ".desktop")) and b"\r" in data:
+            die(f"packaging/linux/{n} contains CR characters (must be LF)")
+
+    pkg_dir = stage / "WindowBridge"
+    if pkg_dir.exists():
+        shutil.rmtree(pkg_dir)
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    for name, data in docs.items():
+        p = pkg_dir / name
+        p.write_bytes(data)
+        p.chmod(0o644)
+    for n in LINUX_FILES:
+        data = read_pkg(n, "linux")
+        p = pkg_dir / n
+        p.write_bytes(data)
+        p.chmod(0o755 if n.endswith(".sh") else 0o644)
+
+    if BINARIES_DIR:
+        rel = BINARIES_DIR
+    elif target_triple:
+        rel = target_dir() / target_triple / "release"
+    else:
+        rel = target_dir() / "release"
+
+    wb_bin = rel / "windowbridge"
+    if not wb_bin.is_file():
+        die(f"windowbridge not found at {wb_bin}. Build it first (or drop --skip-linux-build).")
+    shutil.copyfile(wb_bin, pkg_dir / "windowbridge")
+    (pkg_dir / "windowbridge").chmod(0o755)
+
+    ui_bin = rel / "windowbridge-ui"
+    if ui_bin.is_file():
+        shutil.copyfile(ui_bin, pkg_dir / "windowbridge-ui")
+    elif allow_missing_ui:
+        print("WARNING: windowbridge-ui missing; placeholder used (TEST ONLY)")
+        (pkg_dir / "windowbridge-ui").write_bytes(PLACEHOLDER)
+    else:
+        die(f"windowbridge-ui not found at {ui_bin}. Build it first (or drop --skip-linux-build).")
+    (pkg_dir / "windowbridge-ui").chmod(0o755)
+
+    if ffmpeg_lib_dir is not None:
+        if not ffmpeg_lib_dir.is_dir():
+            die(f"--ffmpeg-lib-dir does not exist: {ffmpeg_lib_dir}")
+        lib_dir = pkg_dir / "lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        for soname in ("libavcodec.so.63", "libavutil.so.61"):
+            src = ffmpeg_lib_dir / soname
+            if not src.exists():
+                die(f"bundled FFmpeg library missing: {src}")
+            dst = lib_dir / soname
+            shutil.copyfile(src, dst)  # follows symlinks
+            dst.chmod(0o755)
+        lgpl = ffmpeg_lib_dir / "COPYING.LGPLv2.1"
+        if not lgpl.is_file():
+            die(f"required LGPLv2.1 license file missing in --ffmpeg-lib-dir: {lgpl}")
+        dst = lib_dir / "COPYING.LGPLv2.1"
+        shutil.copyfile(lgpl, dst)
+        dst.chmod(0o644)
+        notice = PKG / "linux" / "FFMPEG-LGPL-NOTICE.txt"
+        if notice.is_file():
+            ndst = lib_dir / "FFMPEG-LGPL-NOTICE.txt"
+            shutil.copyfile(notice, ndst)
+            ndst.chmod(0o644)
+
+    return pkg_dir
+
+
+def write_normalized_tar_gz(src_root: Path, out: Path) -> None:
+    """Pack `src_root` (e.g. `.../WindowBridge`) into `out` with uid/gid=0 and preserved modes."""
+    def reset_meta(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = ""
+        return ti
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out, "w:gz") as tf:
+        tf.add(src_root, arcname=src_root.name, filter=reset_meta)
+
+
+def build_linux_tarball_local(pkg_dir: Path, out: Path) -> None:
+    step(f"Assemble {out.name} (local)")
+    write_normalized_tar_gz(pkg_dir, out)
+
+
+def build_linux_run_local(pkg_dir: Path, out: Path, ver_label: str, linux_arch: str) -> None:
+    step(f"Assemble {out.name} (local)")
+    header = read_pkg("run-header.sh", "linux")
+    if b"\r" in header:
+        die("packaging/linux/run-header.sh contains CR characters (must be LF)")
+    for token in (b"@PAYLOAD_SHA256@", b"@PAYLOAD_SIZE@", b"@HDRLEN@", b"@VERSION@", b"@ARCH@"):
+        if token not in header:
+            die(f"run-header.sh lacks the placeholder {token.decode()}")
+
+    with tempfile.TemporaryDirectory(prefix="wb-runbuild-") as tmp:
+        tmp_path = Path(tmp)
+        payload_tgz = tmp_path / "payload.tgz"
+        write_normalized_tar_gz(pkg_dir, payload_tgz)
+        payload_bytes = payload_tgz.read_bytes()
+        digest = hashlib.sha256(payload_bytes).hexdigest()
+        size = len(payload_bytes)
+
+        h1 = (
+            header.replace(b"@PAYLOAD_SHA256@", digest.encode("ascii"))
+            .replace(b"@PAYLOAD_SIZE@", str(size).encode("ascii"))
+            .replace(b"@VERSION@", ver_label.encode("ascii"))
+            .replace(b"@ARCH@", linux_arch.encode("ascii"))
+        )
+        hdr_len = len(h1.replace(b"@HDRLEN@", b"        "))
+        padded = f"{hdr_len:<8}".encode("ascii")
+        if len(padded) != 8:
+            die(f"header length {hdr_len} exceeds 8-byte placeholder")
+        h_final = h1.replace(b"@HDRLEN@", padded)
+        if len(h_final) != hdr_len:
+            die("internal: final .run header length mismatch")
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(h_final + payload_bytes)
+        out.chmod(0o755)
+
+        # Verify locally with `sh` when available (always present on Linux CI runners).
+        r_chk = subprocess.run(["sh", str(out), "--check"], capture_output=True, text=True)
+        if r_chk.returncode != 0 or "OK: the installer file is intact." not in r_chk.stdout:
+            die(f".run --check failed ({r_chk.returncode}): {r_chk.stdout}{r_chk.stderr}")
+
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        r_ext = subprocess.run(["sh", str(out), "--extract-only", str(extract_dir)], capture_output=True, text=True)
+        if r_ext.returncode != 0:
+            die(f".run --extract-only failed ({r_ext.returncode}): {r_ext.stdout}{r_ext.stderr}")
+
+        unpacked = extract_dir / "WindowBridge"
+        need = {"windowbridge-ui", "windowbridge", *LINUX_FILES, *DOCS}
+        actual_top = {p.name for p in unpacked.iterdir()} - {"lib"}
+        if actual_top != need:
+            die(f".run payload files differ from expected list: {sorted(actual_top ^ need)}")
+        for n in ("windowbridge-ui", "windowbridge", "install.sh", "uninstall.sh"):
+            if not (stat.S_IMODE((unpacked / n).stat().st_mode) & 0o111):
+                die(f"{n} is not executable inside the .run payload")
+
+    data = out.read_bytes()
+    m = {k: re.search(rb"^" + k + rb"=(\S+)", data[:4096], re.M) for k in (b"PAYLOAD_SHA256", b"PAYLOAD_SIZE", b"HEADER_BYTES")}
+    if not all(m.values()):
+        die("cannot read header values from the built .run")
+    hdr, psize = int(m[b"HEADER_BYTES"].group(1)), int(m[b"PAYLOAD_SIZE"].group(1))
+    marker = b"__WINDOWBRIDGE_PAYLOAD_BELOW__\n"
+    if data[hdr - len(marker):hdr] != marker or len(data) - hdr != psize:
+        die("built .run does not match its header (size/offset)")
+    if hashlib.sha256(data[hdr:]).hexdigest().encode() != m[b"PAYLOAD_SHA256"].group(1):
+        die("built .run does not match its checksum")
+    print(f"{out.name} verified (--check, --extract-only, offset, size, SHA-256)")
 
 
 # ------------------------------------------------------------------------------- installers
@@ -433,7 +654,7 @@ def build_setup_exe(out: Path, files: dict[str, bytes]) -> None:
     print(f"payload: {len(files)} files, {human(payload.stat().st_size)} compressed")
     env = release_env()
     env["WB_SETUP_PAYLOAD"] = str(payload.resolve())
-    r = subprocess.run(["cargo", "build", "--release", "-p", "wb-setup"], cwd=ROOT, env=env)
+    r = subprocess.run(["cargo", "build", "--release", "--locked", "-p", "wb-setup"], cwd=ROOT, env=env)
     payload.unlink(missing_ok=True)
     if r.returncode != 0:
         die("cargo build -p wb-setup failed")
@@ -465,8 +686,8 @@ def verify_setup_exe(exe: Path, expected: dict[str, bytes]) -> None:
 
 
 def build_linux_run(out: Path, ver_label: str, linux_arch: str = "x86_64") -> None:
-    """Assemble the self-extracting .run ON linux-ai from the staged package, check it, scp it back."""
-    step(f"Assemble {out.name} (on linux-ai)")
+    """Assemble the self-extracting .run ON linux-builder from the staged package, check it, scp it back."""
+    step(f"Assemble {out.name} (on linux-builder)")
     header = read_pkg("run-header.sh", "linux")
     if b"\r" in header:
         die("packaging/linux/run-header.sh contains CR characters (must be LF)")
@@ -573,8 +794,12 @@ def main() -> int:
     ap.add_argument("--installers-only", action="store_true", help="only build WindowBridge-Setup-*.exe and WindowBridge-*.run")
     ap.add_argument("--dist", help="output folder (default: dist/)")
     ap.add_argument("--binaries-dir", help="folder holding windowbridge.exe and windowbridge-ui.exe (default: <target>/release)")
-    ap.add_argument("--remote-base", help="linux-ai work folder relative to $HOME (default: scratch/wb-release)")
+    ap.add_argument("--remote-base", help="linux-builder work folder relative to $HOME (default: scratch/wb-release)")
     ap.add_argument("--linux-arch", choices=["x86_64", "aarch64"], default="x86_64", help="Linux target architecture (x86_64 or aarch64 / Raspberry Pi)")
+    ap.add_argument("--ci-local", action="store_true", help="build and package only the local CI platform without SSH to a remote Linux host")
+    ap.add_argument("--platform", choices=["windows", "linux"], default=None, help="target platform for --ci-local (default: auto-detect host OS)")
+    ap.add_argument("--ffmpeg-lib-dir", default=os.environ.get("WB_FFMPEG_LIB_DIR"), help="directory containing bundled libavcodec.so.63, libavutil.so.61, and COPYING.LGPLv2.1 (--ci-local --platform linux)")
+    ap.add_argument("--target", default=None, help="explicit Rust target triple for --ci-local builds")
     a = ap.parse_args()
     if a.dist:
         DIST = Path(a.dist).resolve()
@@ -588,6 +813,50 @@ def main() -> int:
     ver = read_version()
     label = f"{ver}-TESTONLY" if a.allow_missing_ui else ver
     print(f"WindowBridge version {ver}" + ("  [TEST-ONLY ARCHIVES]" if a.allow_missing_ui else ""))
+
+    if a.ci_local:
+        plat = a.platform or ("windows" if sys.platform == "win32" else "linux")
+        DIST.mkdir(exist_ok=True)
+        stage = DIST / "stage"
+        if stage.exists():
+            shutil.rmtree(stage)
+        outputs: list[Path] = []
+        if plat == "windows":
+            if not a.skip_windows_build:
+                windows_build(a.allow_missing_ui)
+            win_zip = DIST / f"WindowBridge-{label}-windows-x64.zip"
+            setup_exe = DIST / f"WindowBridge-Setup-{label}-x64.exe"
+            outputs = [setup_exe] if a.installers_only else [win_zip, setup_exe]
+            for p in outputs:
+                p.unlink(missing_ok=True)
+            docs = common_docs(stage, a.allow_missing_ui)
+            win_files = windows_program_files(docs, a.allow_missing_ui)
+            if not a.installers_only:
+                build_windows_zip(win_zip, win_files)
+                verify_windows_zip(win_zip)
+            build_setup_exe(setup_exe, win_files)
+            verify_setup_exe(setup_exe, win_files)
+        else:
+            triple = local_linux_target_triple(a.linux_arch, a.target)
+            if not a.skip_linux_build:
+                local_linux_build(a.allow_missing_ui, a.linux_arch, triple)
+            lin_tar = DIST / f"WindowBridge-{label}-linux-{a.linux_arch}.tar.gz"
+            run_file = DIST / f"WindowBridge-{label}-{a.linux_arch}.run"
+            outputs = [run_file] if a.installers_only else [lin_tar, run_file]
+            for p in outputs:
+                p.unlink(missing_ok=True)
+            docs = common_docs(stage, a.allow_missing_ui)
+            ff_dir = Path(a.ffmpeg_lib_dir).resolve() if a.ffmpeg_lib_dir else None
+            pkg_dir = build_linux_stage_local(stage, docs, a.allow_missing_ui, triple, ff_dir)
+            if not a.installers_only:
+                build_linux_tarball_local(pkg_dir, lin_tar)
+                verify_linux_tarball(lin_tar)
+            build_linux_run_local(pkg_dir, run_file, label, a.linux_arch)
+        shutil.rmtree(stage, ignore_errors=True)
+        step("Summary (CI-local)")
+        for p in outputs:
+            print(f"{p.stat().st_size:>12,d} B ({human(p.stat().st_size):>10})  {sha256(p)}  {p.name}")
+        return 0
 
     if not a.skip_windows_build:
         windows_build(a.allow_missing_ui)

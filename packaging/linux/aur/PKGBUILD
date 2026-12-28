@@ -1,0 +1,102 @@
+# Maintainer: Timothy Bunce <AlluringCoffee@users.noreply.github.com>
+pkgname=windowbridge
+pkgver=1.7.0
+pkgrel=1
+pkgdesc='Multi-PC window teleportation, software KVM, clipboard sync & encrypted LAN audio over mTLS QUIC'
+arch=('x86_64' 'aarch64')
+url='https://github.com/AlluringCoffee/WindowBridge'
+license=('(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-Font-1.0')
+depends=(
+  'glibc'
+  'libx11'
+  'libxcb'
+  'libxkbcommon'
+  'wayland'
+  'alsa-lib'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'ffmpeg: hardware and software H.264/HEVC video decoding via dlopen (libavcodec/libavutil)'
+  'libva: VAAPI hardware video decoding on Intel/AMD GPUs'
+  'libdrm: DRM hardware video decoding (including Raspberry Pi)'
+  'pipewire-pulse: encrypted bidirectional LAN audio bridge'
+  'wl-clipboard: Wayland clipboard synchronization'
+  'gst-plugins-base: Wayland ScreenCast window capture'
+  'gstreamer: Wayland ScreenCast pipeline'
+)
+makedepends=(
+  'cargo'
+  'pkgconf'
+  'python'
+)
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Replace 'SKIP' with `updpkgsums` once the upstream v1.7.0 source tarball is tagged on GitHub.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "WindowBridge-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "WindowBridge-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN/lib"
+  cargo build --frozen --release -p wb-app -p wb-ui
+  python3 tools/third_party_notices.py --root . --out THIRD-PARTY-NOTICES.txt
+}
+
+package() {
+  cd "WindowBridge-$pkgver"
+
+  # Binaries live in /usr/lib/windowbridge with symlinks in /usr/bin so `$ORIGIN/lib`
+  # and wb-codec's canonicalize(current_exe)/lib resolve optional bundled LGPLv2.1 FFmpeg libs.
+  install -Dm755 target/release/windowbridge "$pkgdir/usr/lib/windowbridge/windowbridge"
+  install -Dm755 target/release/windowbridge-ui "$pkgdir/usr/lib/windowbridge/windowbridge-ui"
+  install -dm755 "$pkgdir/usr/bin"
+  ln -sf ../lib/windowbridge/windowbridge "$pkgdir/usr/bin/windowbridge"
+  ln -sf ../lib/windowbridge/windowbridge-ui "$pkgdir/usr/bin/windowbridge-ui"
+
+  # Optional: bundle pure-LGPLv2.1 FFmpeg 9.1 if WB_FFMPEG_LIB_DIR is provided at build time.
+  if [ -n "${WB_FFMPEG_LIB_DIR:-}" ] && [ -d "$WB_FFMPEG_LIB_DIR" ]; then
+    if [ ! -f "$WB_FFMPEG_LIB_DIR/COPYING.LGPLv2.1" ]; then
+      echo "ERROR: $WB_FFMPEG_LIB_DIR/COPYING.LGPLv2.1 is required when bundling FFmpeg" >&2
+      return 1
+    fi
+    install -dm755 "$pkgdir/usr/lib/windowbridge/lib"
+    cp -L "$WB_FFMPEG_LIB_DIR/libavcodec.so.63" "$pkgdir/usr/lib/windowbridge/lib/libavcodec.so.63"
+    cp -L "$WB_FFMPEG_LIB_DIR/libavutil.so.61" "$pkgdir/usr/lib/windowbridge/lib/libavutil.so.61"
+    chmod 755 "$pkgdir/usr/lib/windowbridge/lib/libavcodec.so.63" "$pkgdir/usr/lib/windowbridge/lib/libavutil.so.61"
+    install -Dm644 "$WB_FFMPEG_LIB_DIR/COPYING.LGPLv2.1" "$pkgdir/usr/lib/windowbridge/lib/COPYING.LGPLv2.1"
+    install -Dm644 "$WB_FFMPEG_LIB_DIR/COPYING.LGPLv2.1" "$pkgdir/usr/share/licenses/$pkgname/COPYING.LGPLv2.1"
+  fi
+
+  # Desktop entry, icon, and systemd user unit
+  install -dm755 "$pkgdir/usr/share/applications"
+  sed -e 's|^Exec=.*|Exec=/usr/bin/windowbridge-ui|' \
+      -e 's|^Icon=.*|Icon=windowbridge|' \
+      packaging/linux/windowbridge.desktop | tr -d '\r' \
+      > "$pkgdir/usr/share/applications/windowbridge.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/windowbridge.desktop"
+  install -Dm644 packaging/linux/windowbridge.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/windowbridge.svg"
+  install -Dm644 packaging/linux/windowbridge.service \
+    "$pkgdir/usr/lib/systemd/user/windowbridge.service"
+
+  # Licenses, third-party attributions (including egui OFL-1.1 / UFL-1.0), and FFmpeg LGPL notice
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+  install -Dm644 THIRD-PARTY-NOTICES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.txt"
+  install -Dm644 packaging/linux/FFMPEG-LGPL-NOTICE.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/FFMPEG-LGPL-NOTICE.txt"
+
+  # Documentation
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 docs/USER_GUIDE.md "$pkgdir/usr/share/doc/$pkgname/USER_GUIDE.md"
+  install -Dm644 packaging/PRIVACY.txt "$pkgdir/usr/share/doc/$pkgname/PRIVACY.txt"
+  install -Dm644 packaging/CHANGELOG.txt "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.txt"
+}

@@ -549,7 +549,10 @@ impl AppStats {
 
 #[cfg(windows)]
 fn pipe_name(role: &str) -> String {
-    format!(r"\\.\pipe\windowbridge-stats-{role}")
+    format!(
+        r"\\.\pipe\windowbridge-stats-{role}{}",
+        crate::control::instance_suffix()
+    )
 }
 
 /// Serve snapshots until the runtime shuts down. Errors are logged, never fatal.
@@ -621,7 +624,10 @@ pub fn unix_path(role: &str) -> std::path::PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("windowbridge-stats-{role}.sock"))
+    dir.join(format!(
+        "windowbridge-stats-{role}{}.sock",
+        crate::control::instance_suffix()
+    ))
 }
 
 /// Client side: fetch one JSON snapshot from a running `role` process.
